@@ -3,7 +3,7 @@
 #
 #   node-tune            меню
 #   node-tune check      посмотреть сервер и что можно улучшить (ничего не меняет)
-#   node-tune apply      применить (спросит перед каждым шагом, сохранит старые значения)
+#   node-tune apply      применить (спросит, что именно; сохранит старые значения)
 #   node-tune rollback   вернуть как было до последнего apply
 #   node-tune update     обновить сам скрипт
 #   node-tune uninstall  удалить (спросит, вернуть ли настройки)
@@ -13,7 +13,10 @@
 # Правила: ничего не меняет без подтверждения, никогда не понижает то, что уже поднято,
 # не трогает iptables/nftables и конфиги Docker, пишет только в свои файлы.
 
-VERSION=0.1.8
+VERSION=0.1.9
+if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
+  echo "node-tune: нужен bash 4.4 или новее (здесь ${BASH_VERSION:-?})" >&2; exit 1
+fi
 set -u
 export LC_ALL=C
 
@@ -42,6 +45,8 @@ S_DOCKER_LOG=https://docs.docker.com/engine/logging/drivers/json-file/
 S_XRAY_SOCK=https://xtls.github.io/en/config/transports/sockopt.html
 S_CF_DIE=https://blog.cloudflare.com/when-tcp-sockets-refuse-to-die/
 S_INTEL700=https://edc.intel.com/content/www/us/en/design/products/ethernet/appnote-perf-tuning-guide-700-series-linux
+S_BOND=https://docs.kernel.org/networking/bonding.html
+S_TCPC=https://raw.githubusercontent.com/torvalds/linux/master/net/ipv4/tcp.c
 
 # --- вывод -------------------------------------------------------------------
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -64,6 +69,10 @@ num()    { awk -v n="$1" 'BEGIN{s=sprintf("%d",n);o="";while(length(s)>3){o=" " 
 human()  { awk -v b="$1" 'BEGIN{split("Б КБ МБ ГБ ТБ",u," ");i=1;while(b>=1024&&i<5){b/=1024;i++};printf((b<10&&i>1)?"%.1f %s":"%d %s",b,u[i])}'; }
 mbps()   { awk -v m="$1" 'BEGIN{if(m>=1000) printf "%.1f Гбит/с", m/1000; else printf "%d Мбит/с", m}'; }
 isnum()  { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
+n0()     { if isnum "${1:-}"; then echo "$1"; else echo 0; fi; }
+pkg_hint() { # pkg_hint имя-в-dnf имя-в-apt → «чем поставить»
+  if have dnf; then echo "dnf install $1"; elif have yum; then echo "yum install $1"; else echo "apt install $2"; fi
+}
 wrap() { # wrap ширина отступ текст — перенос по словам с учётом русских букв
   local LC_ALL=C.UTF-8 w=$1 ind=$2 line="" word; shift 2
   for word in $*; do
@@ -78,7 +87,7 @@ ask()    { # ask "вопрос" → 0 = да
   local a; printf '%s [y/N]: ' "$1"; read -r a </dev/tty || return 1
   a=$(printf '%s' "$a" | tr -d '\r' | sed 's/^[[:space:]]*//')
   a=$(printf '%s' "$a" | tr 'A-Z' 'a-z' | sed 's/[[:space:]]*$//')
-  [ "$a" = y ] || [ "$a" = yes ]
+  [ "$a" = y ] || [ "$a" = yes ] || [ "$a" = д ] || [ "$a" = да ]
 }
 
 # --- план изменений ----------------------------------------------------------
@@ -108,18 +117,23 @@ tip() { TIPS+=("$1"); }
 # =============================================================================
 # 1. Что за сервер
 # =============================================================================
-PHYS=()
-resolve_phys() { # интерфейс → реальные сетевые карты (bond → slaves, vlan → parent)
-  local i=$1 s p x
+PHYS=() BONDS=()
+resolve_phys() { # интерфейс → реальные сетевые карты (bond → порты, vlan → родитель, bridge → порты)
+  local i=$1 depth=${2:-0} l p x found=0
   [ -n "$i" ] && [ -e "/sys/class/net/$i" ] || return
   for x in "${PHYS[@]:-}"; do [ "$x" = "$i" ] && return; done
-  if [ -r "/sys/class/net/$i/bonding/slaves" ]; then
-    for s in $(cat "/sys/class/net/$i/bonding/slaves"); do resolve_phys "$s"; done; return
-  fi
   if [ -e "/sys/class/net/$i/device" ]; then PHYS+=("$i"); return; fi
+  [ -d "/sys/class/net/$i/bonding" ] && BONDS+=("$i")
+  # ядро само ведёт список «кто под кем»: lower_<имя> есть у bond, vlan, bridge, team, macvlan
+  for l in "/sys/class/net/$i"/lower_*; do
+    [ -e "$l" ] || continue
+    found=1; resolve_phys "${l##*/lower_}" $((depth + 1))
+  done
+  [ "$found" = 1 ] && return
   p=$(ip -o link show "$i" 2>/dev/null | awk -F': ' '{print $2}' | sed -n 's/^[^@]*@//p')
-  if [ -n "$p" ] && [ "$p" != NONE ] && [ "$p" != "$i" ]; then resolve_phys "$p"; return; fi
-  PHYS+=("$i")
+  if [ -n "$p" ] && [ "$p" != NONE ] && [ "$p" != "$i" ] && [ -e "/sys/class/net/$p" ]; then resolve_phys "$p" $((depth + 1)); return; fi
+  # виртуальный интерфейс без карты под ним: сам маршрут (wg/tun) запоминаем, порты моста (tap/veth) — нет
+  [ "$depth" = 0 ] && PHYS+=("$i")
 }
 
 detect() {
@@ -138,7 +152,7 @@ detect() {
   [ -z "$DEF_IF" ] && DEF_IF=$(ip -o route get 1.1.1.1 2>/dev/null | awk "$devof")
   [ -z "$DEF_IF" ] && DEF_IF=$(ip -o -6 route show default 2>/dev/null | awk "$devof")
   [ -z "$DEF_IF" ] && DEF_IF=$(ip -o -6 route get 2606:4700:4700::1111 2>/dev/null | awk "$devof")
-  PHYS=(); resolve_phys "$DEF_IF"
+  PHYS=(); BONDS=(); resolve_phys "$DEF_IF"
   # Маршрут ушёл в туннель (wg/tun) без карты под ним — берём физические карты с поднятым линком
   local x has_dev=0
   for x in "${PHYS[@]:-}"; do [ -e "/sys/class/net/$x/device" ] && has_dev=1; done
@@ -146,10 +160,12 @@ detect() {
     for x in /sys/class/net/*; do
       x=${x##*/}
       [ -e "/sys/class/net/$x/device" ] && [ "$(cat "/sys/class/net/$x/carrier" 2>/dev/null)" = 1 ] || continue
-      [ -e "/sys/class/net/$x/master" ] && continue   # slave bond'а — возьмём через bond
+      [ -e "/sys/class/net/$x/master" ] && continue   # порт bond'а или моста
       PHYS+=("$x")
     done
   fi
+  CONTAINER=0
+  case "$VIRT" in lxc*|openvz|docker|podman|systemd-nspawn|rkt|wsl|proot|pouch) CONTAINER=1 ;; esac
   CHAIN="$DEF_IF"
   [ "${#PHYS[@]}" -gt 0 ] && [ "${PHYS[*]}" != "$DEF_IF" ] && CHAIN="$DEF_IF → ${PHYS[*]}"
 }
@@ -183,31 +199,52 @@ nic_info() {
 nic_missed() {
   local i=$1 v
   if have ethtool; then
-    v=$(ethtool -S "$i" 2>/dev/null | awk '$1~/^(rx_missed_errors|rx_dropped|port\.rx_dropped|rx_out_of_buffer|rx_discards|rx_total_discard_pkts):$/{s+=$2; f=1} END{if(f) print s}')
+    v=$(ethtool -S "$i" 2>/dev/null | awk '$1~/^(rx_missed_errors|rx_dropped|port\.rx_dropped|rx_out_of_buffer|rx_discards|rx_total_discard_pkts|rx_queue_[0-9]+_drops):$/{s+=$2; f=1} END{if(f) print s}')
   fi
   [ -z "${v:-}" ] && v=$(( $(cat "/sys/class/net/$i/statistics/rx_missed_errors" 2>/dev/null || echo 0) + $(cat "/sys/class/net/$i/statistics/rx_fifo_errors" 2>/dev/null || echo 0) ))
   echo "${v:-0}"
 }
 ifstat() { cat "/sys/class/net/$1/statistics/$2" 2>/dev/null || echo 0; }
 
-# Замер за SAMPLE_SEC секунд: steal, прерывания по ядрам, трафик, потери на приёме карты
-SAMPLE_SEC=5
-declare -A MISS_D RXP_D MISS_ALL RXP_ALL
+sockstat() { awk -v p="$1:" -v k="$2" '$1==p{for(i=2;i<NF;i+=2) if($i==k) print $(i+1)}' /proc/net/sockstat 2>/dev/null; }
+softnet_drop() { # сколько входящих пакетов ядро выбросило, не успев разобрать (с загрузки)
+  local a b _ s=0
+  while read -r a b _; do s=$((s + 16#$b)); done 2>/dev/null < /proc/net/softnet_stat
+  echo "$s"
+}
+ct_drops() { # сколько соединений conntrack не смог записать (с загрузки); пусто — данных нет
+  local f=/proc/net/stat/nf_conntrack h=() r=() i s=0 idx=()
+  [ -r "$f" ] || return 0
+  {
+    read -r -a h
+    for i in "${!h[@]}"; do case "${h[i]}" in drop|early_drop|insert_failed) idx+=("$i") ;; esac; done
+    while read -r -a r; do for i in "${idx[@]}"; do s=$((s + 16#${r[i]:-0})); done; done
+  } < "$f"
+  echo "$s"
+}
+
+# Замер за SAMPLE_SEC секунд: steal, прерывания по ядрам, трафик, потери на приёме карты, счётчики ядра
+SAMPLE_SEC=15   # по умолчанию; другое время: --time N
+declare -A MISS_D RXP_D MISS_ALL RXP_ALL TX_D
 sample() {
-  local s1 s2 n1 n2 i rb1 tb1 rb2 tb2
-  declare -A m1 p1
-  for i in "${PHYS[@]}"; do m1[$i]=$(nic_missed "$i"); p1[$i]=$(ifstat "$i" rx_packets); done
+  local s1 s2 n1 n2 i rb1 tb1 rb2 tb2 lo1 sd1 ct1 ct2
+  declare -A m1 p1 t1
+  for i in "${PHYS[@]}"; do m1[$i]=$(nic_missed "$i"); p1[$i]=$(ifstat "$i" rx_packets); t1[$i]=$(ifstat "$i" tx_bytes); done
   rb1=$(ifstat "$DEF_IF" rx_bytes); tb1=$(ifstat "$DEF_IF" tx_bytes)
   AOM1=$(tcpext TCPAbortOnMemory); MP1=$(tcpext TCPMemoryPressures)
+  lo1=$(tcpext ListenOverflows); sd1=$(softnet_drop); ct1=$(ct_drops)
   s1=$(grep '^cpu' /proc/stat); n1=$(grep 'NET_RX' /proc/softirqs 2>/dev/null)
   sleep "$SAMPLE_SEC"
   s2=$(grep '^cpu' /proc/stat); n2=$(grep 'NET_RX' /proc/softirqs 2>/dev/null)
   rb2=$(ifstat "$DEF_IF" rx_bytes); tb2=$(ifstat "$DEF_IF" tx_bytes)
-  AOM_D=$(( $(tcpext TCPAbortOnMemory || echo 0) - ${AOM1:-0} )); MP_D=$(( $(tcpext TCPMemoryPressures || echo 0) - ${MP1:-0} ))
+  AOM_D=$(( $(n0 "$(tcpext TCPAbortOnMemory)") - $(n0 "$AOM1") )); MP_D=$(( $(n0 "$(tcpext TCPMemoryPressures)") - $(n0 "$MP1") ))
+  LO_D=$(( $(n0 "$(tcpext ListenOverflows)") - $(n0 "$lo1") )); SD_D=$(( $(softnet_drop) - sd1 ))
+  ct2=$(ct_drops); CT_D=0; isnum "$ct1" && isnum "$ct2" && CT_D=$((ct2 - ct1))
   RX_MBPS=$(( (rb2 - rb1) * 8 / SAMPLE_SEC / 1000000 )); TX_MBPS=$(( (tb2 - tb1) * 8 / SAMPLE_SEC / 1000000 ))
   for i in "${PHYS[@]}"; do
     MISS_ALL[$i]=$(nic_missed "$i"); RXP_ALL[$i]=$(ifstat "$i" rx_packets)
     MISS_D[$i]=$(( MISS_ALL[$i] - m1[$i] )); RXP_D[$i]=$(( RXP_ALL[$i] - p1[$i] ))
+    TX_D[$i]=$(( ($(ifstat "$i" tx_bytes) - t1[$i]) * 8 / SAMPLE_SEC / 1000000 ))
   done
   read -r STEAL SOFT_MAX SOFT_CPU < <(awk '
     NR==FNR {for(i=2;i<=9;i++) a[$1,i]=$i; next}
@@ -221,6 +258,24 @@ sample() {
       {mx=0; s=0; for(i=2;i<=NF;i++){d[i]=$i-a[i]; s+=d[i]; if(d[i]>mx) mx=d[i]}
        c=0; for(i=2;i<=NF;i++) if(mx>0 && d[i]>=mx*0.1) c++; print c, s}' <(echo "$n1") <(echo "$n2"))
   fi
+}
+
+# Включён ли keepalive на входящих соединениях Xray: KA_TOTAL — сколько посмотрели, KA_ON — на скольких есть таймер
+ka_check() {
+  KA_TOTAL=0; KA_ON=0
+  [ "$(id -u)" = 0 ] || return 0
+  local lp
+  lp=$(ss -Hltnp 2>/dev/null | grep -E '"(rw-core|xray)"' | awk '{n=split($4,a,":"); print a[n]}' | sort -un | paste -sd'|' -)
+  [ -n "$lp" ] || return 0
+  read -r KA_TOTAL KA_ON < <(ss -Htno state established 2>/dev/null | head -4000 \
+    | awk -v re=":($lp)\$" '$3 ~ re {t++; if ($0 ~ /timer:\(keepalive/) k++} END{print t+0, k+0}')
+}
+
+boot_ring() { # какой буфер приёма закреплён за картой в boot.d (пусто — никакой)
+  sed -n 's/.*ethtool -G [^ ]* rx \([0-9][0-9]*\).*/\1/p' "$BOOT_DIR/15-ring-$1.sh" 2>/dev/null | head -1
+}
+ring_set_elsewhere() { # буфер карты уже кто-то выставляет при загрузке (systemd, ifupdown, udev…)
+  grep -rqsE "ethtool +(-G|--set-ring) +$1" /etc/systemd /etc/network /etc/networkd-dispatcher /etc/rc.local /etc/udev 2>/dev/null
 }
 
 svc_ports() {
@@ -238,6 +293,7 @@ tcpext() { awk -v k="$1" '$1=="TcpExt:"{ if(!h){for(i=2;i<=NF;i++) n[i]=$i; h=1}
 # =============================================================================
 analyze() {
   local v cur new t
+  [ "$CONTAINER" = 1 ] && warn "Это контейнер ($VIRT): ядро общее с хостом. Большинство настроек меняет только хостинг — пункты ниже могут не примениться"
 
   # ---------- TCP: BBR + fq ----------
   local cc qd avail
@@ -261,7 +317,9 @@ analyze() {
     have tc || break
     if ! tc qdisc show dev "$i" 2>/dev/null | grep -qE '^qdisc fq '; then live_bad+=("$i"); fi
   done
-  if [ "$qd" = fq ] && [ "${#live_bad[@]}" -eq 0 ]; then ok "Очередь пакетов fq"
+  if [ "$qd" = fq ] && ! have tc; then
+    warn "Очередь пакетов: в настройке fq, но на карте не проверено — нет команды tc ($(pkg_hint iproute-tc iproute2))"
+  elif [ "$qd" = fq ] && [ "${#live_bad[@]}" -eq 0 ]; then ok "Очередь пакетов fq"
   else
     local now="$qd"; [ "$qd" = fq ] && now="fq в настройке, но на ${live_bad[*]} другая"
     warn "Очередь пакетов: $now"
@@ -285,36 +343,57 @@ analyze() {
       warn "$k: до $(human "$(f3 "$cur")") на соединение"
       local dir="приёма"; [ $k = tcp_wmem ] && dir="отправки"
       add sysctl net.ipv4.$k "$cur" "$new" "Буфер $dir: до $(human "$buf")" \
-        "$([ $k = tcp_wmem ] && echo 'Буфер нода → клиент — от него зависит скорость скачивания у пользователя. ')Скорость одного соединения ≤ буфер / задержка. $(human "$buf") при 150 мс ≈ $((buf * 8 / 150000)) Мбит/с на одно соединение — с запасом для любого клиента. Больше не ставим: общий лимит памяти TCP (tcp_mem) один на все соединения." \
+        "$([ $k = tcp_wmem ] && echo 'Буфер нода → клиент — от него зависит скорость скачивания у пользователя. ')Скорость одного соединения ограничена буфером: под окно идёт примерно его половина. $(human "$buf") при задержке 150 мс — около $((buf * 8 / 300000)) Мбит/с на одно соединение, с запасом для любого клиента. Больше не ставим: общий лимит памяти TCP (tcp_mem) один на все соединения." \
         "$S_IPS  $S_CF_BUF"
     fi
   done
 
   # ---------- Общая память TCP ----------
   cur=$(sc net.ipv4.tcp_mem)
+  local tused; tused=$(sockstat TCP mem); isnum "$tused" || tused=""
   if isnum "$(f3 "$cur")"; then
     local ram_pages=$((RAM_B / PAGE)) frac=8; [ "$RAM_GB" -ge 8 ] && frac=4
     local tmax=$((ram_pages / frac)) tpr tlo
     tpr=$((tmax * 3 / 4)); tlo=$((tmax / 2))
     local cmax; cmax=$(f3 "$cur")
-    if [ "$cmax" -ge "$tmax" ]; then ok "Память под TCP: до $(human $((cmax * PAGE)))"
+    local upct=0 usedtxt=""
+    if [ -n "$tused" ] && [ "$cmax" -gt 0 ]; then upct=$((tused * 100 / cmax)); usedtxt=", сейчас занято $(human $((tused * PAGE))) ($upct%)"; fi
+    local mp0 ma0 need=0; mp0=$(tcpext TCPMemoryPressures); ma0=$(tcpext TCPAbortOnMemory)
+    { [ "${AOM_D:-0}" -gt 0 ] || [ "${MP_D:-0}" -gt 0 ] || [ "$upct" -ge 70 ] || [ "$(n0 "$ma0")" -gt 0 ]; } && need=1
+    if [ "$cmax" -ge "$tmax" ]; then ok "Память под TCP: до $(human $((cmax * PAGE)))$usedtxt"
+    elif [ "$RAM_GB" -lt 8 ] && [ "$need" = 0 ]; then
+      # на маленьком сервере прибавка к умолчанию ядра невелика — предлагаем только когда памяти реально не хватает
+      ok "Память под TCP: до $(human $((cmax * PAGE)))$usedtxt — хватает"
     else
       local c1 c2; c1=$(echo "$cur" | awk '{print $1}'); c2=$(echo "$cur" | awk '{print $2}')
       [ "$c1" -gt "$tlo" ] && tlo=$c1; [ "$c2" -gt "$tpr" ] && tpr=$c2
-      warn "Память под TCP: до $(human $((cmax * PAGE))) на все соединения"
-      local mp0 ma0; mp0=$(tcpext TCPMemoryPressures); ma0=$(tcpext TCPAbortOnMemory)
-      { isnum "$ma0" && [ "$ma0" -gt 0 ]; } || { isnum "$mp0" && [ "$mp0" -gt 0 ]; } && PRIO=1
+      warn "Память под TCP: до $(human $((cmax * PAGE))) на все соединения$usedtxt"
+      { [ "$need" = 1 ] || [ "$(n0 "$mp0")" -gt 0 ]; } && PRIO=1
       add sysctl net.ipv4.tcp_mem "$cur" "$tlo $tpr $tmax" "Память под все TCP-соединения: до $(human $((tmax * PAGE))) (1/$frac RAM)" \
         "По умолчанию ядро даёт всем TCP-сокетам вместе ~9% RAM. При тысячах клиентов ядро начинает урезать буферы (TCPMemoryPressures), а на пределе — рвать соединения (TCPAbortOnMemory). 1/$frac RAM оставляет место Xray и системе." \
         "$S_IPS  $S_CF_BUF"
     fi
   fi
-  local mp ma; mp=$(tcpext TCPMemoryPressures); ma=$(tcpext TCPAbortOnMemory)
-  if [ "${AOM_D:-0}" -gt 0 ]; then bad "Прямо сейчас ядро рвёт соединения из-за нехватки TCP-памяти: $(num "$AOM_D") за $SAMPLE_SEC с"
+  # «Брошенные» соединения: клиент пропал, не закрыв. У них свой лимит, и счётчик обрывов у него общий с памятью.
+  local orph omax orph_full=0
+  orph=$(sockstat TCP orphan); omax=$(sc net.ipv4.tcp_max_orphans)
+  if isnum "$orph" && isnum "$omax" && [ "$omax" -gt 0 ] && [ $((orph * 100 / omax)) -ge 50 ]; then
+    orph_full=1
+    warn "Брошенных соединений (клиент пропал, не закрыв): $(num "$orph") из $(num "$omax") разрешённых"
+    [ "${AOM_D:-0}" -gt 0 ] && PRIO=1
+    add sysctl net.ipv4.tcp_max_orphans "$omax" "$((omax * 2))" "Лимит брошенных соединений: $(num $((omax * 2)))" \
+      "Когда лимит превышен, ядро сразу рвёт такие соединения — и считает это в тот же счётчик, что и нехватку TCP-памяти. Каждое занимает до ~64 КБ памяти ядра. Причина обычно в мёртвых мобильных клиентах — см. совет про keepalive." \
+      "$S_IPS  $S_TCPC"
+  fi
+  local ma; ma=$(tcpext TCPAbortOnMemory)
+  if [ "${AOM_D:-0}" -gt 0 ] && [ "$orph_full" = 1 ]; then bad "Прямо сейчас ядро рвёт соединения: $(num "$AOM_D") за $SAMPLE_SEC с — похоже, из-за лимита брошенных соединений"
+  elif [ "${AOM_D:-0}" -gt 0 ]; then bad "Прямо сейчас ядро рвёт соединения из-за нехватки TCP-памяти: $(num "$AOM_D") за $SAMPLE_SEC с"
   elif [ "${MP_D:-0}" -gt 0 ]; then warn "Прямо сейчас ядро урезает TCP-память (TCPMemoryPressures)"
   elif isnum "$ma" && [ "$ma" -gt 0 ]; then
     note "   с загрузки $(num "$ma") соединений оборвано из-за нехватки TCP-памяти — сейчас не растёт"
   fi
+  v=$(awk '$1=="oom_kill"{print $2}' /proc/vmstat 2>/dev/null)
+  isnum "$v" && [ "$v" -gt 0 ] && warn "С загрузки ядро $(num "$v") $(plural "$v" раз раза раз) убивало процессы из-за нехватки памяти (OOM)"
 
   # ---------- Мелкие TCP-настройки ----------
   v=$(sc net.ipv4.tcp_mtu_probing)
@@ -333,33 +412,44 @@ analyze() {
     add sysctl net.ipv4.tcp_slow_start_after_idle "$v" 0 "Не сбрасывать скорость после паузы" \
       "Видео грузится кусками с паузами. По умолчанию после каждой паузы соединение начинает разгон с нуля." "$S_IPS"; fi
   v=$(sc net.ipv4.tcp_notsent_lowat)
-  if isnum "$v" && [ "$v" -le 131072 ]; then ok "Очередь неотправленного: $(human "$v")"
-  else warn "Очередь неотправленного на сокет не ограничена"
+  if isnum "$v" && [ "$v" -le 131072 ]; then ok "Запас неотправленных данных на соединение: $(human "$v")"
+  else warn "Запас неотправленных данных на соединение не ограничен"
     add sysctl net.ipv4.tcp_notsent_lowat "$v" 131072 "Не копить больше 128 КБ неотправленного на соединение" \
       "Медленный клиент не держит мегабайты в памяти ядра, меньше задержка. Значение Cloudflare для высокой скорости." "$S_IPS  $S_CF_TCP"; fi
 
   # ---------- Очередь входящих соединений ----------
-  local tsx=65535; [ "$RAM_GB" -lt 4 ] && tsx=16384
+  # 16 384 хватает с запасом; больше — только если очередь реально переполняется
+  local tsx=16384 lod=${LO_D:-0}
+  [ "$lod" -gt 0 ] && tsx=65535
   v=$(sc net.core.somaxconn)
   if isnum "$v" && [ "$v" -ge "$tsx" ]; then ok "Очередь новых подключений: $(num "$v")"
   else warn "Очередь новых подключений: $(num "${v:-0}")"
+    [ "$lod" -gt 0 ] && PRIO=1
     add sysctl net.core.somaxconn "$v" "$tsx" "Очередь новых подключений: $(num $tsx)" \
-      "Когда разом приходит много клиентов (после перезапуска ноды, переключения DNS), лишние отбрасываются. Xray (Go) берёт это число при старте — нужна перезагрузка remnanode." \
+      "Когда разом приходит много клиентов (после перезапуска ноды, переключения DNS), лишние отбрасываются. Xray (Go) берёт это число при старте — после изменения его нужно перезапустить." \
       "$S_CF_SYN  $S_GO" "нужно перезапустить remnanode, чтобы Xray подхватил"
   fi
   local lo; lo=$(tcpext ListenOverflows)
-  isnum "$lo" && [ "$lo" -gt 0 ] && warn "С загрузки очередь подключений переполнялась $(num "$lo") раз"
+  if [ "$lod" -gt 0 ]; then bad "Прямо сейчас очередь подключений переполняется: $(num "$lod") за $SAMPLE_SEC с"
+  elif isnum "$lo" && [ "$lo" -gt 0 ]; then note "   с загрузки очередь подключений переполнялась $(num "$lo") $(plural "$lo" раз раза раз) — сейчас нет"; fi
 
   # ---------- Порты для исходящих ----------
+  # Расширяем только когда портов реально не хватает: каждая UDP-сессия занимает свой порт
   cur=$(sc net.ipv4.ip_local_port_range)
   local plo phi; plo=$(echo "$cur" | awk '{print $1}'); phi=$(echo "$cur" | awk '{print $2}')
-  if isnum "$plo" && [ "$plo" -gt 10000 ]; then
-    local nhi=$phi; [ "$nhi" -lt 65535 ] && nhi=65535
-    warn "Портов для исходящих: $(num $((phi - plo + 1)))"
-    add ports net.ipv4.ip_local_port_range "$cur" "10000 $nhi" "Порты для исходящих: 10000–$nhi" \
-      "Каждая UDP-сессия пользователя (QUIC, игры, звонки) занимает на ноде свой порт, по умолчанию их ~28 тыс. на всю ноду. Порты, которые сейчас слушают сервисы, будут зарезервированы, чтобы ядро их не заняло." \
-      "$S_CF_PORTS  $S_IPS" "сервис, который сейчас выключен и потом начнёт слушать порт в 10000–$plo, может не запуститься — добавь его порт в net.ipv4.ip_local_reserved_ports"
-  else ok "Портов для исходящих: $(num $((phi - plo + 1)))"; fi
+  if isnum "$plo" && isnum "$phi" && [ "$phi" -ge "$plo" ]; then
+    local psize=$((phi - plo + 1)) udp_use ppct
+    udp_use=$(n0 "$(sockstat UDP inuse)"); ppct=$((udp_use * 100 / psize))
+    local pline="Портов для исходящих: $(num "$psize"), UDP-сессии занимают $(num "$udp_use") ($ppct%)"
+    if [ "$plo" -gt 10000 ] && [ "$ppct" -ge 30 ]; then
+      local nhi=$phi; [ "$nhi" -lt 65535 ] && nhi=65535
+      warn "$pline"
+      [ "$ppct" -ge 60 ] && PRIO=1
+      add ports net.ipv4.ip_local_port_range "$cur" "10000 $nhi" "Порты для исходящих: 10000–$nhi" \
+        "Каждая UDP-сессия пользователя (QUIC, игры, звонки) занимает на ноде свой порт, сейчас их $(num "$psize") на всю ноду и занято уже $ppct%. Порты, которые сейчас слушают сервисы, будут зарезервированы, чтобы ядро их не заняло." \
+        "$S_CF_PORTS  $S_IPS" "сервис, который сейчас выключен и потом начнёт слушать порт в 10000–$plo, может не запуститься — добавь его порт в net.ipv4.ip_local_reserved_ports"
+    else ok "$pline"; fi
+  fi
 
   # ---------- Зарезервированные порты (ремонт за node-tune ≤ 0.1.6) ----------
   local rsv rsvn keep
@@ -384,10 +474,16 @@ analyze() {
   else ok "Лимит открытых файлов на систему"; fi
   if [ -n "${XPID:-}" ]; then
     v=$(awk '/Max open files/{print $4}' "/proc/$XPID/limits" 2>/dev/null)
+    local used=""; [ -r "/proc/$XPID/fd" ] && used=$(ls "/proc/$XPID/fd" 2>/dev/null | wc -l)
+    isnum "$used" && [ "$used" -gt 0 ] || used=""
     if isnum "$v" && [ "$v" -lt 1048576 ]; then
-      bad "У Xray лимит файлов $(num "$v") — это ~$(num $((v / 2))) соединений"
-      tip "Лимит файлов Xray: в docker-compose.yml remnanode добавить  ulimits: { nofile: { soft: 1048576, hard: 1048576 } }  и пересоздать контейнер (docker compose up -d)."
-    elif isnum "$v"; then ok "У Xray лимит файлов $(num "$v")"; fi
+      if [ -n "$used" ] && [ $((used * 2)) -lt "$v" ]; then ok "У Xray лимит файлов $(num "$v"), открыто $(num "$used") — запас есть"
+      else
+        if [ -n "$used" ]; then bad "У Xray лимит файлов $(num "$v"), а открыто уже $(num "$used")"
+        else warn "У Xray лимит файлов $(num "$v") — это ~$(num $((v / 2))) соединений"; fi
+        tip "Лимит файлов Xray: в docker-compose.yml remnanode добавить  ulimits: { nofile: { soft: 1048576, hard: 1048576 } }  и пересоздать контейнер (docker compose up -d)."
+      fi
+    elif isnum "$v"; then ok "У Xray лимит файлов $(num "$v")${used:+, открыто $(num "$used")}"; fi
   fi
 
   # ---------- conntrack ----------
@@ -401,10 +497,11 @@ analyze() {
     t=$(pow2down $((RAM_B * budget / 100 / obj)))
     [ "$t" -gt 2097152 ] && t=2097152; [ "$t" -lt 65536 ] && t=65536
     local line="conntrack: $(num "$ctc") из $(num "$ctm") ($pct%)"
-    if [ "$pct" -ge 90 ]; then bad "$line — близко к пределу, новые соединения начнут теряться"
+    if [ "${CT_D:-0}" -gt 0 ]; then bad "$line — прямо сейчас не хватает места: $(num "$CT_D") соединений отброшено за $SAMPLE_SEC с"
+    elif [ "$pct" -ge 90 ]; then bad "$line — близко к пределу, новые соединения начнут теряться"
     elif [ "$pct" -ge 70 ]; then warn "$line"; else ok "$line"; fi
     if [ "$ctm" -lt "$t" ]; then
-      [ "$pct" -ge 70 ] && PRIO=1
+      { [ "$pct" -ge 70 ] || [ "${CT_D:-0}" -gt 0 ]; } && PRIO=1
       add conntrack net.netfilter.nf_conntrack_max "$ctm" "$t" "Таблица conntrack: $(num "$t") записей (~$(human $((t * obj))))" \
         "Таблица отслеживания соединений файрвола. Когда заполнена — новые соединения молча отбрасываются. Размер — до $budget% RAM; хэш-таблица ставится такого же размера, иначе поиск в ней замедляется. Загружаем модуль при старте, чтобы настройка не терялась после перезагрузки." \
         "$S_CT" "" "$ctb"
@@ -424,88 +521,148 @@ analyze() {
   fi
 
   # ---------- Сетевая карта ----------
-  local i nicq_any=0 min_rxq=0
-  for i in "${PHYS[@]}"; do
-    [ -e "/sys/class/net/$i/device" ] || continue
+  local i nicq_any=0 min_rxq=0 max_speed=0 nics=()
+  for i in "${PHYS[@]}"; do [ -e "/sys/class/net/$i/device" ] && nics+=("$i"); done
+  if [ "${#nics[@]}" -eq 0 ]; then warn "Сетевая карта не найдена — очереди, буфер и потери на приёме не проверены"
+  elif ! have ethtool; then warn "Нет команды ethtool — очереди и буфер карты не проверены ($(pkg_hint ethtool ethtool))"; fi
+  for i in "${nics[@]}"; do
     nic_info "$i"
+    [ -n "$N_SPEED" ] && [ "$N_SPEED" -gt "$max_speed" ] && max_speed=$N_SPEED
     [ "$min_rxq" = 0 ] || [ "$N_RXQ" -lt "$min_rxq" ] && min_rxq=$N_RXQ
-    if isnum "$N_QMAX" && [ "$N_QMAX" -gt "${N_QCUR:-0}" ]; then
+    if isnum "$N_QMAX" && [ "$N_QMAX" -gt "${N_QCUR:-0}" ] && [ "${N_QCUR:-0}" -gt 0 ]; then
       t=$N_QMAX; [ "$t" -gt "$CPUS" ] && t=$CPUS
       if [ "$t" -gt "$N_QCUR" ]; then
         warn "$i: очередей $N_QCUR из $N_QMAX возможных"
         add nicq "$i" "$N_QCUR" "$t" "$i: очередей приёма $t (сейчас $N_QCUR)" \
           "Каждая очередь карты обрабатывается своим ядром. Больше очередей — входящий трафик делится между ядрами, а не упирается в одно." \
-          "$S_SCALE" "на виртуалке карта может на секунду пропасть; если хостинг не поддерживает — команда просто не сработает" "$N_KIND"
+          "$S_SCALE" "порт на 1–2 с перестаёт принимать трафик. В bond порты меняются по одному; если хостинг не поддерживает — команда просто не сработает" "$N_KIND"
         nicq_any=1
       fi
     fi
+
+    # Потери на приёме. Единичные пакеты — норма; проблемой считаем от 0,01% пакетов или 10 пакетов/с,
+    # и только если потери повторились на втором коротком замере.
     local md=${MISS_D[$i]:-0} pd=${RXP_D[$i]:-0} ma=${MISS_ALL[$i]:-0} pa=${RXP_ALL[$i]:-0}
-    if [ "$md" -gt 0 ]; then
+    local lossy=0 ring_added=0 keep_n c1
+    keep_n=$(boot_ring "$i")
+    if [ "$md" -gt 0 ] && { [ $((md * 10000)) -ge "$pd" ] || [ "$md" -ge $((10 * SAMPLE_SEC)) ]; }; then
+      c1=$(nic_missed "$i"); sleep 3
+      [ $(( $(nic_missed "$i") - c1 )) -gt 0 ] && lossy=1
+    fi
+    if [ "$lossy" = 1 ]; then
       bad "$i: карта теряет на приёме $(num $((md / SAMPLE_SEC))) пакетов/с ($(awk -v a="$md" -v b="$pd" 'BEGIN{printf "%.3f", (b>0?a*100/b:0)}')%)"
       t=4096; isnum "$N_RING_MAX" && [ "$N_RING_MAX" -lt "$t" ] && t=$N_RING_MAX
       if isnum "$N_RING" && [ "$N_RING" -lt "$t" ]; then
-        PRIO=1; add ring "$i" "$N_RING" "$t" "$i: буфер приёма $t (сейчас $N_RING из $N_RING_MAX)" \
+        PRIO=1; ring_added=1
+        add ring "$i" "$N_RING" "$t" "$i: буфер приёма $t (сейчас $N_RING из $N_RING_MAX)" \
           "Карта выбрасывает пакеты, когда при всплеске трафика её кольцевой буфер заполнен, а ядро ещё не забрало предыдущие. $N_RING мест на очередь для такой скорости мало. Максимум $N_RING_MAX не ставим: больше памяти и задержки, 4096 — пример из руководства Intel." \
-          "$S_INTEL700" "порт на 1–2 с теряет связь. В bond порты меняются по одному с ожиданием подъёма — трафик держит второй; на одиночной карте клиенты переподключатся"
+          "$S_INTEL700" "порт на 1–2 с теряет связь. В bond порты меняются по одному с ожиданием подъёма — трафик держит второй; на одиночной карте клиенты переподключатся. Не поднимется за 30 с — верну как было"
       else
-        if isnum "$N_RING" && [ "$N_RING" -ge 2048 ] && [ ! -f "$BOOT_DIR/15-ring-$i.sh" ] \
-           && ! grep -rqsE "ethtool +(-G|--set-ring) +$i" /etc/systemd /etc/network /etc/networkd-dispatcher /etc/rc.local /etc/udev 2>/dev/null; then
-          add ringkeep "$i" "не закреплён" "$N_RING после перезагрузки" "$i: сохранить буфер приёма $N_RING после перезагрузки" \
-            "Буфер $N_RING выставлен вручную и после перезагрузки вернётся к значению драйвера (обычно 256–1024) — потери станут больше. Ничего не меняется сейчас — только запоминается текущее." \
-            "$S_INTEL700"
-        fi
         tip "$i теряет пакеты на приёме при буфере ${N_RING:-?}. Дальше смотреть: на каких ядрах прерывания очередей (/proc/interrupts), не упирается ли CPU, interrupt moderation (ethtool -c). ($S_INTEL700)"
       fi
-    elif isnum "$N_RING" && [ "$N_RING" -ge 2048 ] && [ ! -f "$BOOT_DIR/15-ring-$i.sh" ] \
-         && ! grep -rqsE "ethtool +(-G|--set-ring) +$i" /etc/systemd /etc/network /etc/networkd-dispatcher /etc/rc.local /etc/udev 2>/dev/null; then
-      ok "$i: потерь на приёме нет, буфер $N_RING"
-      add ringkeep "$i" "не закреплён" "$N_RING после перезагрузки" "$i: сохранить буфер приёма $N_RING после перезагрузки" \
-        "Буфер $N_RING выставлен вручную и после перезагрузки вернётся к значению драйвера (обычно 256–1024), потери появятся снова. Ничего не меняется сейчас — только запоминается текущее." \
-        "$S_INTEL700"
+    elif [ "$md" -gt 0 ]; then
+      ok "$i: потери на приёме единичные ($(num "$md") $(plural "$md" пакет пакета пакетов) за $SAMPLE_SEC с) — буфер трогать незачем"
     elif [ "$pa" -gt 0 ] && [ $((ma * 10000 / pa)) -ge 1 ]; then
-      ok "$i: сейчас потерь на приёме нет"
+      ok "$i: сейчас потерь на приёме нет${N_RING:+, буфер $N_RING}"
       note "   с загрузки потеряно $(num "$ma") ($(awk -v a="$ma" -v b="$pa" 'BEGIN{printf "%.3f", a*100/b}')%) — были всплески; если повторится, node-tune предложит буфер"
-    elif [ "$pd" -gt 0 ]; then ok "$i: потерь на приёме нет"
+    elif [ "$pd" -gt 0 ]; then
+      if [ "$N_DRV" = virtio_net ]; then ok "$i: потерь на приёме не видно (виртуальная карта считает их не полностью)"
+      else ok "$i: потерь на приёме нет${N_RING:+, буфер $N_RING}"; fi
+    fi
+
+    # Закрепление буфера: слетел после перезагрузки или держится только до неё
+    if [ "$ring_added" = 0 ] && isnum "$N_RING"; then
+      if isnum "$keep_n" && [ "$N_RING" -lt "$keep_n" ]; then
+        warn "$i: буфер приёма закреплён $keep_n, а сейчас $N_RING — после перезагрузки не применился"
+        add ring "$i" "$N_RING" "$keep_n" "$i: вернуть буфер приёма $keep_n (сейчас $N_RING)" \
+          "Буфер $keep_n был закреплён, но при загрузке не выставился — скорее всего, карта появилась позже, чем сработал node-tune. Новая версия при загрузке ждёт карту." \
+          "$S_INTEL700" "порт на 1–2 с теряет связь. В bond порты меняются по одному; не поднимется за 30 с — верну как было"
+      elif [ -z "$keep_n" ] && [ "$N_RING" -ge 2048 ] && ! ring_set_elsewhere "$i"; then
+        add ringkeep "$i" "не закреплён" "$N_RING после перезагрузки" "$i: сохранить буфер приёма $N_RING после перезагрузки" \
+          "Если буфер $N_RING поднимали вручную, после перезагрузки он вернётся к значению драйвера (обычно 256–1024) и потери появятся снова. Сейчас ничего не меняется — только запоминается текущее значение." \
+          "$S_INTEL700"
+      fi
     fi
   done
-  local eff=$min_rxq
+
+  # ---------- Распределение приёма по ядрам ----------
+  local eff=$min_rxq hot rps_now=""
   [ "$nicq_any" = 1 ] && eff=$CPUS
+  hot=$(awk -v s="$SOFT_MAX" 'BEGIN{print (s>=20)?1:0}')
+  [ "${#nics[@]}" -gt 0 ] && rps_now=$(cat "/sys/class/net/${nics[0]}/queues/rx-0/rps_cpus" 2>/dev/null | tr -d ',0\n')
+  local rps_why="У карты $min_rxq $(plural "$min_rxq" очередь очереди очередей) на $CPUS $(plural "$CPUS" ядро ядра ядер) — весь входящий трафик разбирает $min_rxq $(plural "$min_rxq" ядро ядра ядер), остальные ждут.$([ "$hot" = 1 ] && echo " Сейчас $SOFT_CPU занят сетью на $SOFT_MAX% — оно упрётся первым.") RPS передаёт пакеты другим ядрам, RFS — тому ядру, где работает поток Xray этого соединения."
   if [ "$CPUS" -gt 1 ] && [ "$min_rxq" -gt 0 ] && [ $((eff * 2)) -le "$CPUS" ]; then
-    local rps_now; rps_now=$(cat "/sys/class/net/${PHYS[0]}/queues/rx-0/rps_cpus" 2>/dev/null | tr -d ',0')
-    if [ -z "$rps_now" ]; then
-      local hot; hot=$(awk -v s="$SOFT_MAX" 'BEGIN{print (s>=20)?1:0}')
-      [ "$hot" = 1 ] && PRIO=1
-      add rps "${PHYS[*]}" "выкл" "все $CPUS $(plural "$CPUS" ядро ядра ядер)" "Раздать обработку входящих пакетов на все ядра (RPS/RFS)" \
-        "У карты $min_rxq $(plural "$min_rxq" очередь очереди очередей) на $CPUS $(plural "$CPUS" ядро ядра ядер) — весь входящий трафик разбирает $min_rxq $(plural "$min_rxq" ядро ядра ядер), остальные ждут.$([ "$hot" = 1 ] && echo " Сейчас $SOFT_CPU занят прерываниями на $SOFT_MAX% — оно упрётся первым.") RPS передаёт пакеты другим ядрам, RFS — тому ядру, где работает поток Xray этого соединения." \
+    if [ -n "$rps_now" ]; then ok "RPS уже включён"
+    elif [ -f "$BOOT_DIR/30-rps.sh" ]; then
+      warn "RPS закреплён, но сейчас выключен — после перезагрузки не применился"
+      PRIO=1; add rps "${nics[*]}" "выкл" "все $CPUS $(plural "$CPUS" ядро ядра ядер)" "Снова раздать приём пакетов на все ядра (RPS/RFS)" \
+        "$rps_why Настройка была закреплена, но при загрузке не выставилась — новая версия при загрузке ждёт карту." \
         "$S_SCALE" "немного больше нагрузки на CPU; сравни загрузку ядер до и после"
-    else ok "RPS уже включён"; fi
+    elif [ "$min_rxq" -le 2 ] && [ "$hot" = 1 ]; then
+      PRIO=1; add rps "${nics[*]}" "выкл" "все $CPUS $(plural "$CPUS" ядро ядра ядер)" "Раздать приём пакетов на все ядра (RPS/RFS)" \
+        "$rps_why" "$S_SCALE" "немного больше нагрузки на CPU; сравни загрузку ядер до и после"
+    elif [ "$min_rxq" -le 2 ]; then
+      ok "Приём идёт через $min_rxq $(plural "$min_rxq" ядро ядра ядер) из $CPUS, но сеть грузит его всего на $SOFT_MAX% — раздавать на остальные пока незачем"
+      note "   проверь ещё раз в час пик: от 20% предложу включить RPS"
+    elif [ "$hot" = 1 ]; then
+      tip "У карты $min_rxq $(plural "$min_rxq" очередь очереди очередей) на $CPUS $(plural "$CPUS" ядро ядра ядер), и $SOFT_CPU занят сетью на $SOFT_MAX%. На таком сервере RPS сам не включаю: раздавать надо не на все ядра, а на ядра того же NUMA-узла, что и прерывание очереди — это делается руками. ($S_SCALE)"
+    fi
   fi
-  if awk -v s="$SOFT_MAX" 'BEGIN{exit !(s>=20)}'; then
+  if [ "$hot" = 1 ]; then
     local hmsg="$SOFT_CPU занят прерываниями сети на $SOFT_MAX% — при росте трафика оно упрётся первым"
-    if awk -v s="$SOFT_MAX" 'BEGIN{exit !(s>=40)}'; then bad "$hmsg"; else warn "$hmsg"; fi
+    if awk -v s="$SOFT_MAX" 'BEGIN{exit !(s>=60)}'; then bad "$hmsg"; else warn "$hmsg"; fi
     # одна очередь и RPS уже включён: прерывание карты всё равно приходит на одно ядро
-    if [ "$min_rxq" = 1 ] && [ "$CPUS" -gt 1 ] && [ -n "$(cat "/sys/class/net/${PHYS[0]}/queues/rx-0/rps_cpus" 2>/dev/null | tr -d ',0')" ]; then
+    if [ "$min_rxq" = 1 ] && [ "$CPUS" -gt 1 ] && [ -n "$rps_now" ]; then
       tip "У карты одна очередь: RPS раздаёт пакеты по ядрам, но само прерывание карты всё равно приходит на одно ядро. Дальше поможет только многоочередная карта — попросить хостинг включить multiqueue virtio (очередей = числу vCPU). Тогда node-tune предложит их включить."
     fi
   fi
   if [ "$min_rxq" -gt 1 ] && ! pgrep -x irqbalance >/dev/null 2>&1 && [ "${NETRX_ACTIVE:-0}" -le 1 ] && [ "${NETRX_SUM:-0}" -gt 1000 ]; then
-    tip "Прерывания карты идут на одно ядро, irqbalance не запущен. Поставить: apt install irqbalance  (раздаёт прерывания очередей по ядрам)."
+    tip "Прерывания карты идут на одно ядро, irqbalance не запущен. Поставить: $(pkg_hint irqbalance irqbalance)  (раздаёт прерывания очередей по ядрам)."
   fi
-  local sd=0 sq=0 a b c
-  while read -r a b c _; do sd=$((sd + 16#$b)); sq=$((sq + 16#$c)); done < /proc/net/softnet_stat
+  local sd sq=0 a b c; sd=$(softnet_drop)
+  while read -r a b c _; do sq=$((sq + 16#$c)); done < /proc/net/softnet_stat
   local bl; bl=$(sc net.core.netdev_max_backlog)
-  if [ "$sd" -gt 0 ] && isnum "$bl"; then
-    t=8192; [ "${N_SPEED:-0}" -ge 10000 ] && t=16384
-    bad "С загрузки ядро выбросило $(num "$sd") входящих пакетов: не успевало разбирать"
-    [ "$bl" -lt "$t" ] && add sysctl net.core.netdev_max_backlog "$bl" "$t" "Очередь входящих пакетов на ядро: $(num $t)" \
-      "Пакеты теряются ещё до TCP (счётчик dropped в /proc/net/softnet_stat). Бóльшая очередь сглаживает всплески; главное лекарство — больше ядер на приём (очереди, RPS)." "$S_SCALE"
+  if [ "${SD_D:-0}" -gt 0 ] && isnum "$bl"; then
+    t=8192; [ "$max_speed" -ge 10000 ] && t=16384
+    bad "Прямо сейчас ядро выбрасывает входящие пакеты: $(num "$SD_D") за $SAMPLE_SEC с — не успевает разбирать"
+    if [ "$bl" -lt "$t" ]; then
+      PRIO=1; add sysctl net.core.netdev_max_backlog "$bl" "$t" "Очередь входящих пакетов на ядро: $(num $t)" \
+        "Пакеты теряются ещё до TCP (счётчик dropped в /proc/net/softnet_stat). Бóльшая очередь сглаживает всплески; главное лекарство — больше ядер на приём (очереди, RPS)." "$S_SCALE"
+    fi
+  elif [ "$sd" -gt 0 ]; then
+    note "   с загрузки ядро выбросило $(num "$sd") входящих пакетов (не успевало разбирать) — сейчас не растёт"
   fi
-  [ "$sq" -gt 0 ] && [ "$sd" -eq 0 ] && note "   softnet time_squeeze $(num "$sq") с загрузки — ядру иногда не хватает времени на пакеты, но без потерь"
+  [ "$sq" -gt 0 ] && [ "$sd" -eq 0 ] && note "   ядру иногда не хватает времени на пакеты (time_squeeze $(num "$sq") с загрузки), но без потерь"
+
+  # ---------- Bond: оба ли порта работают на отправку ----------
+  local bn mode pol sl d tot mx parts
+  for bn in "${BONDS[@]}"; do
+    mode=$(awk '{print $1}' "/sys/class/net/$bn/bonding/mode" 2>/dev/null)
+    pol=$(awk '{print $1}' "/sys/class/net/$bn/bonding/xmit_hash_policy" 2>/dev/null)
+    tot=0; mx=0; parts=""
+    for sl in $(cat "/sys/class/net/$bn/bonding/slaves" 2>/dev/null); do
+      d=${TX_D[$sl]:-0}; tot=$((tot + d)); [ "$d" -gt "$mx" ] && mx=$d
+      parts="${parts:+$parts, }$sl ↑ $(mbps "$d")"
+    done
+    case "$mode" in
+      active-backup) ok "$bn: режим «один порт работает, второй в запасе» (active-backup) — $parts" ;;
+      802.3ad|balance-xor)
+        if [ "$tot" -lt 100 ]; then ok "$bn: трафика мало — как порты делят отправку, не видно ($parts)"
+        elif [ $((mx * 100 / tot)) -ge 90 ]; then
+          warn "$bn: почти вся отправка идёт через один порт — $parts"
+          if [ "$pol" = layer2 ]; then
+            tip "$bn делит отправку между портами по MAC-адресу получателя (xmit_hash_policy=layer2). У ноды получатель один — шлюз, поэтому всё уходит через один порт, а второй простаивает. Чтобы работали оба — layer3+4 (делит по соединениям). Попробовать можно сразу, без перезагрузки: echo layer3+4 > /sys/class/net/$bn/bonding/xmit_hash_policy — и запустить node-tune check ещё раз. Чтобы осталось после перезагрузки — в настройках сети: netplan «transmit-hash-policy: layer3+4», ifupdown «bond-xmit-hash-policy layer3+4». Приём между портами делит коммутатор хостинга — это не наша сторона. ($S_BOND)"
+          else
+            tip "$bn: отправка идёт через один порт, хотя правило деления уже $pol. Проверь, что оба порта в одной группе у хостинга: cat /proc/net/bonding/$bn (у обоих портов должен быть один Aggregator ID). ($S_BOND)"
+          fi
+        else ok "$bn: отправка делится между портами — $parts"; fi ;;
+    esac
+  done
 
   # ---------- Следы старых скриптов ----------
   if [ -f /etc/sysctl.d/99-vpn-tuning.conf ]; then
     warn "Есть /etc/sysctl.d/99-vpn-tuning.conf от node-diagnostic"
-    tip "Старый node-diagnostic: /etc/sysctl.d/99-vpn-tuning.conf ставит cake и буферы 64 МБ. node-tune перекрывает его своими значениями (наш файл читается позже), но лучше его удалить после apply: rm /etc/sysctl.d/99-vpn-tuning.conf"
+    tip "Старый node-diagnostic: /etc/sysctl.d/99-vpn-tuning.conf ставит cake и буферы 64 МБ. node-tune перекрывает его своими значениями (наш файл читается позже). Удалить можно после apply: rm /etc/sysctl.d/99-vpn-tuning.conf — но часть настроек сейчас держится на нём, поэтому после следующей перезагрузки запусти node-tune ещё раз: он предложит недостающее."
   fi
   for u in vpn-rps vpn-ring; do
     systemctl is-enabled "$u.service" >/dev/null 2>&1 && tip "Старый node-diagnostic: включён $u.service. Если node-tune настраивает то же самое — отключи: systemctl disable --now $u.service"
@@ -520,10 +677,14 @@ analyze() {
       local big; big=$(find /var/lib/docker/containers -name '*-json.log' -size +100M -printf '%s\n' 2>/dev/null | sort -n | tail -1)
       local w="Логи Docker без ограничения размера"; [ -n "$big" ] && w="$w (самый большой уже $(human "$big"))"
       warn "$w"
-      tip "Логи Docker лежат на сервере: /var/lib/docker/containers/<id>/<id>-json.log. Размер по контейнерам: for c in \$(docker ps -q); do docker inspect -f '{{.Name}} {{.LogPath}}' \$c; done | while read n p; do echo \"\$(du -h \$p | cut -f1) \$n\"; done. Ограничить: в /etc/docker/daemon.json (по умолчанию его нет — создать) {\"log-driver\": \"json-file\", \"log-opts\": {\"max-size\": \"50m\", \"max-file\": \"3\"}}, затем systemctl restart docker и пересоздать контейнеры (docker compose up -d --force-recreate). Ошибка в JSON не даст Docker запуститься — проверить до рестарта: dockerd --validate. ($S_DOCKER_LOG)"
+      tip "Логи Docker не ограничены по размеру. В /etc/docker/daemon.json (нет файла — создать): {\"log-driver\": \"json-file\", \"log-opts\": {\"max-size\": \"50m\", \"max-file\": \"3\"}}. Проверить файл: dockerd --validate, затем systemctl restart docker и пересоздать контейнеры: docker compose up -d --force-recreate. ($S_DOCKER_LOG)"
     else ok "Логи Docker ограничены по размеру"; fi
   fi
-  tip "Мёртвые мобильные клиенты: на входящих соединениях Xray keepalive по умолчанию выключен, системные tcp_keepalive_* на них не действуют. В профиле Xray у inbound: \"sockopt\": {\"tcpKeepAliveIdle\": 120, \"tcpKeepAliveInterval\": 30}. ($S_XRAY_SOCK , $S_CF_DIE)"
+  ka_check
+  if [ "$KA_TOTAL" -ge 50 ] && [ "$KA_ON" -eq 0 ]; then
+    warn "Keepalive на входящих соединениях Xray выключен"
+    tip "Мёртвые мобильные клиенты: без keepalive нода не узнаёт, что клиент пропал, и держит его соединение. В профиле Xray у inbound: \"sockopt\": {\"tcpKeepAliveIdle\": 120, \"tcpKeepAliveInterval\": 30}. ($S_XRAY_SOCK , $S_CF_DIE)"
+  elif [ "$KA_TOTAL" -ge 50 ]; then ok "Keepalive на входящих соединениях Xray включён"; fi
 }
 
 # =============================================================================
@@ -533,7 +694,8 @@ show_server() {
   hdr "🖥  Сервер"
   local kind="виртуалка ($VIRT)"; [ "$VIRT" = none ] && kind="выделенный"
   kv "CPU" "$CPUS $(plural "$CPUS" поток потока потоков) · ${CPU_MODEL:-?} · $kind"
-  kv "Память" "${RAM_GB} ГБ"
+  local mav; mav=$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null)
+  kv "Память" "${RAM_GB} ГБ$(isnum "$mav" && echo ", свободно $(human $((mav * 1024)))")"
   kv "Ядро" "$KERNEL"
 
   hdr "🌐 Сеть"
@@ -567,19 +729,28 @@ show_server() {
   fi
 }
 
+is_risky() { case "${C_KIND[$1]}" in ring|nicq) return 0 ;; esac; return 1; }  # на 1–2 с рвёт связь на порту
+
 show_plan() {
-  local n=${#C_KIND[@]} i
+  local n=${#C_KIND[@]} i hotn=0 riskn=0 t
   if [ "$n" -eq 0 ]; then hdr "🎉 Менять нечего"; note "Все проверенные настройки уже не хуже рекомендованных."
   else
     hdr "🛠  Что предлагаю ($n)"
     for ((i = 0; i < n; i++)); do
-      local tag=""; [ "${C_PRIO[i]}" = 1 ] && tag="🔥 "
+      local tag=""
+      [ "${C_PRIO[i]}" = 1 ] && { tag="🔥 "; hotn=$((hotn + 1)); }
+      is_risky "$i" && { tag="$tag⚡ "; riskn=$((riskn + 1)); }
       printf '\n   %s%d. %s%s%s\n' "$BO" $((i + 1)) "$tag" "${C_TITLE[i]}" "$N"
       printf '      %sсейчас:%s %s  →  %s%s%s\n' "$D" "$N" "${C_CUR[i]:-—}" "$G" "${C_NEW[i]}" "$N"
       wrap 90 '      ' "${C_WHY[i]}"
-      [ -n "${C_RISK[i]}" ] && printf '      %s⚠️  %s%s\n' "$Y" "${C_RISK[i]}" "$N"
-      printf '      %s📎 %s%s\n' "$D" "${C_SRC[i]}" "$N"
+      [ -n "${C_RISK[i]}" ] && wrap 88 '         ' "${C_RISK[i]}" | sed "1s/^         /      ⚠️  /"
+      [ "${VERBOSE:-0}" = 1 ] && printf '      %s📎 %s%s\n' "$D" "${C_SRC[i]}" "$N"
     done
+    echo
+    if [ "$hotn" -gt 0 ]; then printf '   %sИтог:%s 🔥 важных — %d, остальных — %d\n' "$BO" "$N" "$hotn" $((n - hotn))
+    else printf '   %sИтог:%s срочного нет, %d %s по мелочи\n' "$BO" "$N" "$n" "$(plural "$n" пункт пункта пунктов)"; fi
+    note "🔥 — мешает уже сейчас$([ "$riskn" -gt 0 ] && echo " · ⚡ — на 1–2 с оборвёт связь на порту карты")"
+    [ "${VERBOSE:-0}" = 1 ] || note "Источники по каждому пункту: node-tune check --why"
   fi
   if [ "${#TIPS[@]}" -gt 0 ]; then
     hdr "💡 Это вне ядра, руками"
@@ -612,33 +783,66 @@ set_sysctl() { # ключ значение (старое для отката)
   conf_set "$SYSCTL_FILE" "$k" "$v"
 }
 
-boot_frag() { # имя содержимое — команда, повторяемая при загрузке
-  mkdir -p "$BOOT_DIR"; printf '#!/bin/sh\n%s\n' "$2" > "$BOOT_DIR/$1.sh"
-  if [ ! -f "$UNIT_FILE" ]; then
-    cat > "$UNIT_FILE" <<EOF
+boot_frag() { # имя содержимое [карты…] — команда, повторяемая при загрузке; сначала ждёт появления карт
+  local name=$1 body=$2 d pre=""; shift 2
+  for d in "$@"; do
+    pre="${pre}i=0; while [ ! -e /sys/class/net/$d ] && [ \$i -lt 20 ]; do sleep 1; i=\$((i+1)); done
+"
+  done
+  mkdir -p "$BOOT_DIR"; printf '#!/bin/sh\n%s%s\n' "$pre" "$body" > "$BOOT_DIR/$name.sh"
+  # юнит переписываем каждый раз: у версий ≤ 0.1.8 он падал на пустом boot.d
+  cat > "$UNIT_FILE" <<EOF
 [Unit]
 Description=node-tune: сетевые настройки, которых нет в sysctl
-After=network-pre.target systemd-modules-load.service
+After=network-pre.target systemd-modules-load.service systemd-sysctl.service
 Before=network-online.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'for f in $BOOT_DIR/*.sh; do sh "\$f"; done'
+ExecStart=/bin/sh -c 'for f in $BOOT_DIR/*.sh; do [ -f "\$\$f" ] && sh "\$\$f"; done; :'
 
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload 2>/dev/null; systemctl enable node-tune.service >/dev/null 2>&1
-  fi
+  systemctl daemon-reload 2>/dev/null; systemctl enable node-tune.service >/dev/null 2>&1
 }
 
-cpumask() { # все ядра → маска для rps_cpus (группы по 32 бита через запятую)
-  local n=$1 hex="" out="" i r
-  for ((i = 0; i < n / 4; i++)); do hex="f$hex"; done
-  r=$((n % 4)); [ "$r" -gt 0 ] && hex="$(printf '%x' $(((1 << r) - 1)))$hex"
-  while [ "${#hex}" -gt 8 ]; do out=",${hex: -8}$out"; hex=${hex:0:${#hex}-8}; done
-  echo "$hex$out"
+cpumask() { # работающие ядра → маска для rps_cpus (группы по 32 бита через запятую)
+  local list part a b c g maxg=0 out="" w=()
+  list=$(cat /sys/devices/system/cpu/online 2>/dev/null); [ -n "$list" ] || list="0-$((CPUS - 1))"
+  for part in ${list//,/ }; do
+    a=${part%-*}; b=${part#*-}
+    for ((c = a; c <= b; c++)); do
+      g=$((c / 32)); w[g]=$(( ${w[g]:-0} | (1 << (c % 32)) )); [ "$g" -gt "$maxg" ] && maxg=$g
+    done
+  done
+  for ((g = maxg; g >= 0; g--)); do
+    if [ -z "$out" ]; then out=$(printf '%x' "${w[g]:-0}"); else out="$out,$(printf '%08x' "${w[g]:-0}")"; fi
+  done
+  echo "$out"
+}
+
+wait_link() { # порт поднялся? порт bond'а — ещё и вернулся в bond. 0 = да
+  local k=$1 w
+  for w in $(seq 1 30); do
+    if [ "$(cat "/sys/class/net/$k/carrier" 2>/dev/null)" = 1 ]; then
+      [ -r "/sys/class/net/$k/bonding_slave/mii_status" ] || return 0
+      [ "$(cat "/sys/class/net/$k/bonding_slave/mii_status" 2>/dev/null)" = up ] && { sleep 10; return 0; }
+    fi
+    sleep 1
+  done
+  return 1
+}
+link_up() { [ "$(cat "/sys/class/net/$1/carrier" 2>/dev/null)" = 1 ]; }
+
+resv_set() { # список зарезервированных портов; пустой — очистить
+  if [ -n "$1" ]; then sysctl -w "net.ipv4.ip_local_reserved_ports=$1" >/dev/null 2>&1
+  else echo > /proc/sys/net/ipv4/ip_local_reserved_ports 2>/dev/null; fi
+}
+resv_undo() { # строка отката для него же
+  if [ -n "$1" ]; then echo "sysctl -w 'net.ipv4.ip_local_reserved_ports=$1' >/dev/null"
+  else echo "echo > /proc/sys/net/ipv4/ip_local_reserved_ports"; fi
 }
 
 apply_one() {
@@ -650,21 +854,26 @@ apply_one() {
       set_sysctl "$k" "$v" || return 1
       line_add "$MODLOAD_FILE" tcp_bbr ;;
     qdisc)
+      local oldq f="" devs=() touched=0
+      oldq=$(sc net.core.default_qdisc)
       set_sysctl net.core.default_qdisc fq || return 1
-      local f=""
+      if ! have tc; then note "   команды tc нет — на карте fq появится после перезагрузки"; return 0; fi
       for x in "${PHYS[@]}"; do
-        [ -e "/sys/class/net/$x/device" ] && have tc || continue
+        [ -e "/sys/class/net/$x/device" ] || continue
         # корневую очередь создаём заново: многоочередной карте — mq (внутри неё ядро само ставит fq), одноочередной — fq
         local cmd="tc qdisc replace dev $x root fq"
         [ "$(find "/sys/class/net/$x/queues" -maxdepth 1 -name 'tx-*' | wc -l)" -gt 1 ] && cmd="tc qdisc replace dev $x root handle 1: mq"
         $cmd 2>/dev/null || continue
-        undo "tc qdisc del dev $x root 2>/dev/null"
+        undo "tc qdisc del dev $x root 2>/dev/null; :"
+        touched=1; devs+=("$x")
         f="$f
 tc qdisc show dev $x | grep -q '^qdisc fq ' || $cmd 2>/dev/null"
       done
-      [ -n "$f" ] && boot_frag 20-qdisc "$f"
+      # откат идёт с конца: сначала вернуть старую очередь по умолчанию, потом пересоздать очереди на картах
+      [ "$touched" = 1 ] && undo "sysctl -w 'net.core.default_qdisc=$oldq' >/dev/null"
+      [ -n "$f" ] && boot_frag 20-qdisc "$f" "${devs[@]}"
       for x in "${PHYS[@]}"; do
-        [ -e "/sys/class/net/$x/device" ] && have tc || continue
+        [ -e "/sys/class/net/$x/device" ] || continue
         tc qdisc show dev "$x" | grep -q '^qdisc fq ' || { note "   на $x fq не встал — применится после перезагрузки"; }
       done ;;
     conntrack)
@@ -693,8 +902,8 @@ tc qdisc show dev $x | grep -q '^qdisc fq ' || $cmd 2>/dev/null"
         '($1>=lo && $1<olo) || ($1>ohi && $1<=hi)' | paste -sd, -)
       if [ -n "$listen" ]; then
         res=$(printf '%s,%s' "$old_res" "$listen" | tr ',' '\n' | grep -v '^$' | sort -un | paste -sd, -)
-        sysctl -w "net.ipv4.ip_local_reserved_ports=$res" >/dev/null 2>&1 || return 1
-        undo "sysctl -w 'net.ipv4.ip_local_reserved_ports=$old_res' >/dev/null"
+        resv_set "$res" || return 1
+        undo "$(resv_undo "$old_res")"
         conf_set "$SYSCTL_FILE" net.ipv4.ip_local_reserved_ports "$res"
         cnt=$(echo "$listen" | tr ',' '\n' | wc -l)
         note "   зарезервированы порты сервисов ($cnt): $(echo "$listen" | cut -c1-120)"
@@ -702,37 +911,47 @@ tc qdisc show dev $x | grep -q '^qdisc fq ' || $cmd 2>/dev/null"
       fi
       set_sysctl "$k" "$v" ;;
     nicq)
-      local kind=${C_ARG[i]:-combined}
+      local kind=${C_ARG[i]:-combined} oldq=${C_CUR[i]} was=0
+      link_up "$k" && was=1
       ethtool -L "$k" "$kind" "$v" 2>/dev/null || return 1
-      undo "ethtool -L $k $kind ${C_CUR[i]} 2>/dev/null"
-      boot_frag "10-queues-$k" "ethtool -L $k $kind $v 2>/dev/null" ;;
+      if [ "$was" = 1 ] && ! wait_link "$k"; then
+        ethtool -L "$k" "$kind" "$oldq" 2>/dev/null
+        printf '   %s⚠️  %s не поднялся за 30 с — вернул очереди как были и дальше не иду%s\n' "$R" "$k" "$N"
+        wait_link "$k" || printf '   %s❌ %s всё ещё без связи — проверь сервер%s\n' "$R" "$k" "$N"
+        STOP_APPLY=1; return 1
+      fi
+      undo "ethtool -L $k $kind $oldq && wl $k"
+      boot_frag "10-queues-$k" "ethtool -L $k $kind $v 2>/dev/null" "$k" ;;
     fixres)
       local old_r; old_r=$(sc "$k")
-      sysctl -w "$k=${C_ARG[i]}" >/dev/null 2>&1 || return 1
-      undo "sysctl -w '$k=$old_r' >/dev/null"
+      resv_set "${C_ARG[i]}" || return 1
+      undo "$(resv_undo "$old_r")"
       if [ -n "${C_ARG[i]}" ]; then conf_set "$SYSCTL_FILE" "$k" "${C_ARG[i]}"
       else sed -i '/^net\.ipv4\.ip_local_reserved_ports/d' "$SYSCTL_FILE"; fi ;;
     ringkeep)
-      boot_frag "15-ring-$k" "ethtool -G $k rx ${v%% *} 2>/dev/null" ;;
+      boot_frag "15-ring-$k" "ethtool -G $k rx ${v%% *} 2>/dev/null" "$k" ;;
     ring)
+      local oldr=${C_CUR[i]} was=0
+      link_up "$k" && was=1
       ethtool -G "$k" rx "$v" 2>/dev/null || return 1
-      undo "ethtool -G $k rx ${C_CUR[i]} 2>/dev/null"
-      boot_frag "15-ring-$k" "ethtool -G $k rx $v 2>/dev/null"
-      # ждём, пока порт поднимется, иначе следующий порт bond'а уронит весь канал
-      local w
-      for w in $(seq 1 30); do
-        [ "$(cat "/sys/class/net/$k/carrier" 2>/dev/null)" = 1 ] && break; sleep 1
-      done
-      [ "$(cat "/sys/class/net/$k/carrier" 2>/dev/null)" = 1 ] || { printf '   %s⚠️  %s не поднялся за 30 с — дальше не иду%s\n' "$R" "$k" "$N"; STOP_APPLY=1; return 1; }
-      [ -e "/sys/class/net/$k/master" ] && sleep 10
-      ;;
+      # ждём, пока порт поднимется, иначе следующий порт bond'а уронит весь канал; не поднялся — возвращаем как было
+      if [ "$was" = 1 ] && ! wait_link "$k"; then
+        ethtool -G "$k" rx "$oldr" 2>/dev/null
+        printf '   %s⚠️  %s не поднялся за 30 с — вернул буфер %s и дальше не иду%s\n' "$R" "$k" "$oldr" "$N"
+        wait_link "$k" || printf '   %s❌ %s всё ещё без связи — проверь сервер%s\n' "$R" "$k" "$N"
+        STOP_APPLY=1; return 1
+      fi
+      undo "ethtool -G $k rx $oldr && wl $k"
+      boot_frag "15-ring-$k" "ethtool -G $k rx $v 2>/dev/null" "$k" ;;
     rps)
-      local mask q nq cnt f=""
-      mask=$(cpumask "$CPUS")
-      set_sysctl net.core.rps_sock_flow_entries 32768 || return 1
+      local mask q nq cnt f="" ent=65536 cur_ent
+      mask=$(cpumask)
+      cur_ent=$(sc net.core.rps_sock_flow_entries)
+      if isnum "$cur_ent" && [ "$cur_ent" -ge "$ent" ]; then ent=$cur_ent   # уже не меньше — не понижаем
+      else set_sysctl net.core.rps_sock_flow_entries "$ent" || return 1; fi
       for x in $k; do
         nq=$(find "/sys/class/net/$x/queues" -maxdepth 1 -name 'rx-*' | wc -l); [ "$nq" -gt 0 ] || continue
-        cnt=$((32768 / nq))
+        cnt=$((ent / nq))
         for q in /sys/class/net/$x/queues/rx-*; do
           undo "echo $(cat "$q/rps_cpus") > $q/rps_cpus; echo $(cat "$q/rps_flow_cnt") > $q/rps_flow_cnt"
           echo "$mask" > "$q/rps_cpus" && echo "$cnt" > "$q/rps_flow_cnt" || return 1
@@ -740,7 +959,8 @@ tc qdisc show dev $x | grep -q '^qdisc fq ' || $cmd 2>/dev/null"
         f="$f
 for q in /sys/class/net/$x/queues/rx-*; do echo $mask > \$q/rps_cpus; echo $cnt > \$q/rps_flow_cnt; done"
       done
-      boot_frag 30-rps "$f" ;;
+      # shellcheck disable=SC2086
+      boot_frag 30-rps "$f" $k ;;
     *) return 1 ;;
   esac
 }
@@ -763,32 +983,41 @@ conflicts() { # наши ключи, заданные иначе в других
 
 cmd_apply() {
   [ "$(id -u)" = 0 ] || die "Нужен root: sudo node-tune apply"
-  local n=${#C_KIND[@]} i sel=() pick
+  local n=${#C_KIND[@]} i x pick rl="" rcount=0 sel=()
+  local -A want=()
   [ "$n" -eq 0 ] && return 0
+  for ((i = 0; i < n; i++)); do is_risky "$i" && { rl="${rl:+$rl, }$((i + 1))"; rcount=$((rcount + 1)); }; done
   echo
-  if [ "${ASSUME_YES:-0}" = 1 ]; then for ((i = 0; i < n; i++)); do sel+=("$i"); done
+  if [ "${ASSUME_YES:-0}" = 1 ]; then
+    for ((i = 0; i < n; i++)); do
+      if is_risky "$i" && [ "${RISKY:-0}" != 1 ]; then
+        printf '   ⏭  %s — с -y не применяю: на 1–2 с оборвёт связь. Добавь --risky или выбери номером\n' "${C_TITLE[i]}"
+      else want[$i]=1; fi
+    done
   else
     while :; do
-      if [ "${OFFER:-0}" = 1 ]; then
-        printf '%sПрименить?%s [y/N] или номера через пробел (например: 1 3 5): ' "$BO" "$N"
-      else
-        printf '%sПрименить всё?%s [Y/n] или номера через пробел (например: 1 3 5): ' "$BO" "$N"
-      fi
+      printf '%sПрименить?%s [y/N] или номера через пробел (например: 1 3 5): ' "$BO" "$N"
       read -r pick </dev/tty || pick=n
-      # без пробелов и \r по краям, латиница в нижний регистр
-      pick=$(printf '%s' "$pick" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr 'A-Z' 'a-z')
+      # без пробелов и \r по краям, запятые — как пробелы, латиница в нижний регистр
+      pick=$(printf '%s' "$pick" | tr -d '\r' | tr ',' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr 'A-Z' 'a-z')
       case "$pick" in
-        y|yes) for ((i = 0; i < n; i++)); do sel+=("$i"); done; break ;;
-        '') if [ "${OFFER:-0}" = 1 ]; then echo "Ничего не меняю."; return 0; fi
-            for ((i = 0; i < n; i++)); do sel+=("$i"); done; break ;;
-        n|no) echo "Ничего не меняю."; return 0 ;;
+        y|yes|д|да)
+          for ((i = 0; i < n; i++)); do is_risky "$i" || want[$i]=1; done
+          if [ "$rcount" -eq 1 ]; then
+            ask "⚡ Пункт $rl на 1–2 с оборвёт связь на порту карты. Применить и его?" && for ((i = 0; i < n; i++)); do is_risky "$i" && want[$i]=1; done
+          elif [ "$rcount" -gt 1 ]; then
+            ask "⚡ Пункты $rl на 1–2 с оборвут связь на порту карты. Применить и их?" && for ((i = 0; i < n; i++)); do is_risky "$i" && want[$i]=1; done
+          fi
+          break ;;
+        ''|n|no|н|нет) echo "Ничего не меняю."; return 0 ;;
       esac
-      sel=()
-      for x in $pick; do isnum "$x" && [ "$x" -ge 1 ] && [ "$x" -le "$n" ] && sel+=($((x - 1))); done
-      [ "${#sel[@]}" -gt 0 ] && break
+      want=()
+      for x in $pick; do isnum "$x" && [ "$x" -ge 1 ] && [ "$x" -le "$n" ] && want[$((x - 1))]=1; done
+      [ "${#want[@]}" -gt 0 ] && break
       echo "   Не понял «$pick». Ответь y, n или номера пунктов от 1 до $n."
     done
   fi
+  for ((i = 0; i < n; i++)); do [ -n "${want[$i]:-}" ] && sel+=("$i"); done
   [ "${#sel[@]}" -eq 0 ] && { echo "Ничего не выбрано."; return 0; }
 
   BK="$STATE_DIR/backup-$(date +%Y%m%d-%H%M%S)"
@@ -797,30 +1026,54 @@ cmd_apply() {
   for f in "${OUR_FILES[@]}"; do [ -f "$f" ] && cp -a "$f" "$BK/files/$(echo "$f" | tr / _)"; done
   [ -d "$BOOT_DIR" ] && cp -a "$BOOT_DIR" "$BK/files/boot.d"
   printf '%s\n' "${OUR_FILES[@]}" > "$BK/files.list"
+  : > "$BK/plan.txt"
 
   hdr "⚙️  Применяю"
-  local okc=0 fail=0
+  local okc=0 fail=0 skip=0
   STOP_APPLY=0
   for i in "${sel[@]}"; do
-    [ "$STOP_APPLY" = 1 ] && { printf '   ⏭  %s — пропущено\n' "${C_TITLE[i]}"; continue; }
-    if apply_one "$i"; then printf '   ✅ %s\n' "${C_TITLE[i]}"; okc=$((okc + 1))
+    [ "$STOP_APPLY" = 1 ] && { printf '   ⏭  %s — пропущено\n' "${C_TITLE[i]}"; skip=$((skip + 1)); continue; }
+    if apply_one "$i"; then printf '   ✅ %s\n' "${C_TITLE[i]}"; okc=$((okc + 1)); printf '%s\n' "${C_TITLE[i]}" >> "$BK/plan.txt"
     else printf '   ❌ %s — не получилось, пропускаю\n' "${C_TITLE[i]}"; fail=$((fail + 1)); fi
   done
   conflicts
-  echo
+  printf '\n   %sПрименено: %d из %d%s' "$BO" "$okc" "${#sel[@]}" "$N"
+  [ "$fail" -gt 0 ] && printf ' · не вышло: %d' "$fail"
+  [ "$skip" -gt 0 ] && printf ' · пропущено: %d' "$skip"
+  printf '\n'
   note "Старые значения: $BK"
   printf '   💾 Вернуть как было: %snode-tune rollback%s\n' "$BO" "$N"
   for i in "${sel[@]}"; do
-    [ "${C_KEY[i]}" = net.core.somaxconn ] && printf '   🔁 Перезапусти remnanode, чтобы Xray взял новую очередь подключений: %sdocker restart remnanode%s\n' "$C" "$N"
+    if [ "${C_KEY[i]}" = net.core.somaxconn ]; then
+      if have docker; then printf '   🔁 Перезапусти remnanode, чтобы Xray взял новую очередь подключений: %sdocker restart remnanode%s\n' "$C" "$N"
+      else printf '   🔁 Перезапусти Xray, чтобы он взял новую очередь подключений\n'; fi
+    fi
   done
-  [ "$fail" -gt 0 ] && printf '\n   Готово: %d, не вышло: %d\n' "$okc" "$fail"
+  printf '   🔍 Посмотреть результат: %snode-tune check%s — лучше в час пик, когда нагрузка настоящая\n' "$BO" "$N"
 }
+
+RESTORE_FAIL=0
+# wl <порт> — подождать, пока порт поднимется (и вернётся в bond), прежде чем трогать следующий
+RESTORE_FN='wl() { i=0; while [ $i -lt 30 ]; do [ "$(cat /sys/class/net/$1/carrier 2>/dev/null)" = 1 ] && break; sleep 1; i=$((i+1)); done; if [ -e /sys/class/net/$1/master ]; then sleep 10; fi; }'
+run_restore() { # каталог бэкапа → вернуть значения в работающем ядре, в обратном порядке, по одной строке
+  local line
+  [ -f "$1/restore.sh" ] || return 0
+  while IFS= read -r line; do
+    case "$line" in ''|'#'*) continue ;; esac
+    if ! sh -c "$RESTORE_FN; $line" 2>/dev/null; then
+      RESTORE_FAIL=$((RESTORE_FAIL + 1)); printf '   ⚠️  не вернулось: %s\n' "$line"
+    fi
+  done < <(tac "$1/restore.sh")
+}
+stamp_h() { local s=${1##*backup-}; echo "${s:0:4}-${s:4:2}-${s:6:2} ${s:9:2}:${s:11:2}"; }
 
 cmd_rollback() {
   [ "$(id -u)" = 0 ] || die "Нужен root: sudo node-tune rollback"
   local BK; BK=$(ls -d "$STATE_DIR"/backup-* 2>/dev/null | grep -v '\.done$' | sort | tail -1)
   [ -n "$BK" ] || die "Нечего откатывать — бэкапов в $STATE_DIR нет"
-  echo "Последний apply: $(basename "$BK")"
+  echo "Последнее применение: $(stamp_h "$BK")"
+  if [ -s "$BK/plan.txt" ]; then echo "Будет возвращено:"; sed 's/^/   • /' "$BK/plan.txt"; fi
+  grep -q ethtool "$BK/restore.sh" 2>/dev/null && printf '   ⚡ порт карты на 1–2 с потеряет связь (в bond — по одному порту, с ожиданием)\n'
   ask "Вернуть настройки как были до него?" || { echo "Отмена."; return 0; }
   # 1. файлы: удаляем свои, возвращаем прежние
   local f
@@ -832,10 +1085,11 @@ cmd_rollback() {
   rm -f "$BOOT_DIR"/*.sh 2>/dev/null
   [ -d "$BK/files/boot.d" ] && cp -a "$BK/files/boot.d/." "$BOOT_DIR/"
   # 2. значения в работающем ядре — в обратном порядке
-  tac "$BK/restore.sh" | grep -v '^#' | sh 2>/dev/null
+  RESTORE_FAIL=0; run_restore "$BK"
   systemctl daemon-reload 2>/dev/null
   mv "$BK" "$BK.done"
-  ok "Вернул как было до $(basename "$BK")"
+  if [ "$RESTORE_FAIL" -eq 0 ]; then ok "Вернул как было до $(stamp_h "$BK")"
+  else warn "Вернул не всё: $RESTORE_FAIL $(plural "$RESTORE_FAIL" строка строки строк) выше не сработали. Файлы настроек возвращены — после перезагрузки всё будет как до применения"; fi
 }
 
 cmd_uninstall() {
@@ -844,16 +1098,19 @@ cmd_uninstall() {
   bks=$(ls -d "$STATE_DIR"/backup-* 2>/dev/null | grep -v '\.done$' | sort -r)
   if [ -n "$bks" ] || [ -f "$SYSCTL_FILE" ] || [ -d "$BOOT_DIR" ]; then
     echo "node-tune менял настройки этого сервера."
-    if ask "Вернуть всё как было до node-tune? (н — настройки останутся и будут работать)"; then revert=1; fi
+    grep -qs ethtool $(printf '%s/restore.sh ' $bks) /dev/null && printf '   ⚡ при возврате порт карты на 1–2 с потеряет связь (в bond — по одному порту)\n'
+    if ask "Вернуть всё как было до node-tune? (Enter или n — настройки останутся и будут работать)"; then revert=1; fi
   fi
   if [ "$revert" = 1 ]; then
     systemctl disable node-tune.service >/dev/null 2>&1
     rm -f "${OUR_FILES[@]}"; rm -rf "$BOOT_DIR" "$(dirname "$BOOT_DIR")" 2>/dev/null
     systemctl daemon-reload 2>/dev/null
     # от последнего apply к первому — в конце окажемся в состоянии «до node-tune»
-    for f in $bks; do tac "$f/restore.sh" | grep -v '^#' | sh 2>/dev/null; done
+    RESTORE_FAIL=0
+    for f in $bks; do run_restore "$f"; done
     rm -rf "$STATE_DIR"
-    ok "Настройки возвращены, файлы node-tune удалены"
+    if [ "$RESTORE_FAIL" -eq 0 ]; then ok "Настройки возвращены, файлы node-tune удалены"
+    else warn "Файлы node-tune удалены, но $RESTORE_FAIL $(plural "$RESTORE_FAIL" значение значения значений) выше не вернулось — после перезагрузки всё будет как до node-tune"; fi
   elif [ -n "$bks" ]; then
     note "Настройки оставлены: $SYSCTL_FILE и др. Бэкапы — в $STATE_DIR"
   fi
@@ -867,8 +1124,11 @@ node-tune $VERSION — сетевые настройки Linux под VPN-нод
 
   node-tune              меню
   node-tune check        посмотреть сервер и что можно улучшить (ничего не меняет)
+  node-tune check --why  то же, со ссылками на источники по каждому пункту
+  node-tune check --time 120   смотреть на нагрузку 120 с вместо 15 (так же для apply)
   node-tune apply        применить (спросит, что именно; сохранит старые значения)
-  node-tune apply -y     применить всё без вопросов
+  node-tune apply -y     применить без вопросов всё, кроме пунктов ⚡ (они рвут связь на 1–2 с)
+  node-tune apply -y --risky   применить без вопросов вообще всё
   node-tune rollback     вернуть как было до последнего apply
   node-tune update       обновить node-tune до последней версии
   node-tune uninstall    удалить (спросит, вернуть ли настройки как были)
@@ -881,28 +1141,24 @@ menu() {
   local self c last
   self=$(readlink -f "$0" 2>/dev/null || echo "$0")
   while :; do
-    printf '\n%snode-tune %s%s · %s\n' "$BO" "$VERSION" "$N" "$(hostname)"
+    printf '\n%snode-tune %s%s · %s\n' "$BO" "$VERSION" "$N" "$(hostname 2>/dev/null)"
     last=$(ls -d "$STATE_DIR"/backup-* 2>/dev/null | grep -v '\.done$' | sort | tail -1)
-    if [ -n "$last" ]; then
-      last=${last##*backup-}
-      note "настройки применены: ${last:0:4}-${last:4:2}-${last:6:2} ${last:9:2}:${last:11:2}"
+    if [ -n "$last" ]; then note "настройки применены: $(stamp_h "$last")"
     elif [ -f "$SYSCTL_FILE" ]; then note "настройки применены"
     else note "настройки ещё не применялись"; fi
     printf '\n'
-    printf '   1) 🔍 Проверить сервер\n'
-    printf '   2) ⚙️  Настроить\n'
-    printf '   3) ↩️  Откатить последнее применение\n'
-    printf '   4) 🔄 Обновить node-tune\n'
-    printf '   5) 🗑  Удалить node-tune\n'
+    printf '   1) 🔍 Проверить сервер и настроить (перед изменениями спрошу)\n'
+    printf '   2) ↩️  Откатить последнее применение\n'
+    printf '   3) 🔄 Обновить node-tune\n'
+    printf '   4) 🗑  Удалить node-tune\n'
     printf '   0) Выход\n\n'
     printf '   Выбор: '; read -r c </dev/tty || exit 0
     c=$(printf '%s' "$c" | tr -d ' \r')
     case "$c" in
       1) bash "$self" check --offer ;;
-      2) bash "$self" apply -y ;;
-      3) bash "$self" rollback ;;
-      4) bash "$self" update; exit ;;
-      5) bash "$self" uninstall; [ -e "$self" ] || exit 0 ;;
+      2) bash "$self" rollback ;;
+      3) bash "$self" update; exit ;;
+      4) bash "$self" uninstall; [ -e "$self" ] || exit 0 ;;
       0|q|'') exit 0 ;;
       *) echo "   Нет такого пункта: $c"; continue ;;
     esac
@@ -914,30 +1170,44 @@ main() {
   local cmd=check
   # без аргументов в терминале — меню; без терминала (скрипты, cron) — проверка, как раньше
   if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then cmd=menu; fi
+  local want_time=0
   for a in "$@"; do
+    if [ "$want_time" = 1 ]; then want_time=0; SAMPLE_SEC=$a; continue; fi
     case "$a" in
+      -t|--time) want_time=1 ;;
+      --time=*) SAMPLE_SEC=${a#*=} ;;
       apply|rollback|check|update|uninstall) cmd=$a ;;
       remove|delete) cmd=uninstall ;;
       -y|--yes) ASSUME_YES=1 ;;
+      --risky) RISKY=1 ;;
+      --why|--sources) VERBOSE=1 ;;
       --offer) OFFER=1 ;;
       -h|--help|help) usage; exit 0 ;;
       -v|--version|version) echo "node-tune $VERSION"; exit 0 ;;
       *) usage; exit 1 ;;
     esac
   done
+  { isnum "$SAMPLE_SEC" && [ "$SAMPLE_SEC" -ge 5 ] && [ "$SAMPLE_SEC" -le 3600 ]; } || die "--time: число секунд от 5 до 3600, например --time 120"
   [ "$(uname -s)" = Linux ] || die "Только для Linux"
   [ "$cmd" = menu ] && { menu; exit; }
   [ "$cmd" = rollback ] && { cmd_rollback; exit; }
   [ "$cmd" = uninstall ] && { cmd_uninstall; exit; }
   if [ "$cmd" = update ]; then
     [ "$(id -u)" = 0 ] || die "Нужен root: sudo node-tune update"
-    exec bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/Khalif-abd/node-tune/main/install.sh)'
+    local t rc; t=$(mktemp) || die "Не могу создать временный файл"
+    curl -fsSL https://raw.githubusercontent.com/Khalif-abd/node-tune/main/install.sh -o "$t" \
+      || { rm -f "$t"; die "Не удалось скачать установщик — проверь интернет. Версия осталась $VERSION"; }
+    echo "Сейчас: node-tune $VERSION"
+    bash "$t"; rc=$?; rm -f "$t"; exit "$rc"
   fi
+  # apply без root — говорим сразу, а не после замера
+  [ "$cmd" = apply ] && [ "$(id -u)" != 0 ] && die "Нужен root: sudo node-tune apply"
 
-  printf '%snode-tune %s%s · %s\n' "$BO" "$VERSION" "$N" "$(hostname)"
-  [ "$(id -u)" = 0 ] || note "без root часть данных не видна (conntrack slab, лимиты процессов)"
+  printf '%snode-tune %s%s · %s\n' "$BO" "$VERSION" "$N" "$(hostname 2>/dev/null)"
+  [ "$(id -u)" = 0 ] || note "без root часть данных не видна (conntrack slab, лимиты процессов, keepalive)"
   detect
-  XPID=$(pgrep -f 'rw-core|xray' 2>/dev/null | head -1)
+  XPID=$( { pgrep -x rw-core || pgrep -x xray; } 2>/dev/null | head -1)
+  note "смотрю на нагрузку $SAMPLE_SEC с… (дольше: --time 120)"
   sample
   show_server
   hdr "🔍 Проверка"
@@ -946,7 +1216,7 @@ main() {
   show_plan
   if [ "$cmd" = apply ]; then cmd_apply
   elif [ "${OFFER:-0}" = 1 ] && [ "${#C_KIND[@]}" -gt 0 ] && [ "$(id -u)" = 0 ]; then cmd_apply
-  elif [ "${#C_KIND[@]}" -gt 0 ]; then printf '\n   Применить: %ssudo node-tune apply%s (или пункт 2 в меню)\n' "$BO" "$N"; fi
+  elif [ "${#C_KIND[@]}" -gt 0 ]; then printf '\n   Применить: %ssudo node-tune apply%s\n' "$BO" "$N"; fi
   echo
 }
 
