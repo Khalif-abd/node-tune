@@ -13,7 +13,7 @@
 # Правила: ничего не меняет без подтверждения, никогда не понижает то, что уже поднято,
 # не трогает iptables/nftables и конфиги Docker, пишет только в свои файлы.
 
-VERSION=0.1.4
+VERSION=0.1.6
 set -u
 export LC_ALL=C
 
@@ -292,6 +292,8 @@ analyze() {
       local c1 c2; c1=$(echo "$cur" | awk '{print $1}'); c2=$(echo "$cur" | awk '{print $2}')
       [ "$c1" -gt "$tlo" ] && tlo=$c1; [ "$c2" -gt "$tpr" ] && tpr=$c2
       warn "Память под TCP: до $(human $((cmax * PAGE))) на все соединения"
+      local mp0 ma0; mp0=$(tcpext TCPMemoryPressures); ma0=$(tcpext TCPAbortOnMemory)
+      { isnum "$ma0" && [ "$ma0" -gt 0 ]; } || { isnum "$mp0" && [ "$mp0" -gt 0 ]; } && PRIO=1
       add sysctl net.ipv4.tcp_mem "$cur" "$tlo $tpr $tmax" "Память под все TCP-соединения: до $(human $((tmax * PAGE))) (1/$frac RAM)" \
         "По умолчанию ядро даёт всем TCP-сокетам вместе ~9% RAM. При тысячах клиентов ядро начинает урезать буферы (TCPMemoryPressures), а на пределе — рвать соединения (TCPAbortOnMemory). 1/$frac RAM оставляет место Xray и системе." \
         "$S_IPS  $S_CF_BUF"
@@ -345,6 +347,20 @@ analyze() {
       "Каждая UDP-сессия пользователя (QUIC, игры, звонки) занимает на ноде свой порт, по умолчанию их ~28 тыс. на всю ноду. Порты, которые сейчас слушают сервисы, будут зарезервированы, чтобы ядро их не заняло." \
       "$S_CF_PORTS  $S_IPS" "сервис, который сейчас выключен и потом начнёт слушать порт в 10000–$plo, может не запуститься — добавь его порт в net.ipv4.ip_local_reserved_ports"
   else ok "Портов для исходящих: $(num $((phi - plo + 1)))"; fi
+
+  # ---------- Зарезервированные порты (ремонт за node-tune ≤ 0.1.5) ----------
+  local rsv rsvn keep
+  rsv=$(sc net.ipv4.ip_local_reserved_ports)
+  # ядро отдаёт список диапазонами: 33000-33100,40000 — считаем порты, а не элементы
+  rsvn=$(echo "$rsv" | tr ',' '\n' | awk -F- 'NF==2{n+=$2-$1+1; next} /[0-9]/{n++} END{print n+0}')
+  if [ "$rsvn" -gt 50 ] && grep -qs '^net.ipv4.ip_local_reserved_ports' "$SYSCTL_FILE"; then
+    # порты сервисов вне стандартного диапазона 32768–60999
+    keep=$(ss -Hltun 2>/dev/null | awk '{n=split($5,a,":"); p=a[n]; if(p ~ /^[0-9]+$/ && p>=10000 && (p<32768 || p>60999)) print p}' | sort -un | paste -sd, -)
+    bad "Зарезервировано $(num "$rsvn") $(plural "$rsvn" порт порта портов) — это ошибка старой версии node-tune"
+    PRIO=1; add fixres net.ipv4.ip_local_reserved_ports "$(num "$rsvn") $(plural "$rsvn" порт порта портов)" "${keep:-пусто}" "Убрать лишние зарезервированные порты" \
+      "node-tune 0.1.2–0.1.5 по ошибке резервировал порты, которые в момент применения занимали исходящие UDP-сессии пользователей. Оставляем только порты сервисов, которые сейчас слушают вне стандартного диапазона." \
+      "$S_IPS" "" "$keep"
+  fi
 
   # ---------- Лимит открытых файлов ----------
   v=$(sc fs.file-max)
@@ -419,6 +435,12 @@ analyze() {
           "Карта выбрасывает пакеты, когда при всплеске трафика её кольцевой буфер заполнен, а ядро ещё не забрало предыдущие. $N_RING мест на очередь для такой скорости мало. Максимум $N_RING_MAX не ставим: больше памяти и задержки, 4096 — пример из руководства Intel." \
           "$S_INTEL700" "порт на 1–2 с теряет связь. В bond порты меняются по одному с ожиданием подъёма — трафик держит второй; на одиночной карте клиенты переподключатся"
       else
+        if isnum "$N_RING" && [ "$N_RING" -ge 2048 ] && [ ! -f "$BOOT_DIR/15-ring-$i.sh" ] \
+           && ! grep -rqsE "ethtool +(-G|--set-ring) +$i" /etc/systemd /etc/network /etc/networkd-dispatcher /etc/rc.local /etc/udev 2>/dev/null; then
+          add ringkeep "$i" "не закреплён" "$N_RING после перезагрузки" "$i: сохранить буфер приёма $N_RING после перезагрузки" \
+            "Буфер $N_RING выставлен вручную и после перезагрузки вернётся к значению драйвера (обычно 256–1024) — потери станут больше. Ничего не меняется сейчас — только запоминается текущее." \
+            "$S_INTEL700"
+        fi
         tip "$i теряет пакеты на приёме при буфере ${N_RING:-?}. Дальше смотреть: на каких ядрах прерывания очередей (/proc/interrupts), не упирается ли CPU, interrupt moderation (ethtool -c). ($S_INTEL700)"
       fi
     elif isnum "$N_RING" && [ "$N_RING" -ge 2048 ] && [ ! -f "$BOOT_DIR/15-ring-$i.sh" ] \
@@ -649,15 +671,21 @@ tc qdisc show dev $x | grep -q '^qdisc fq ' || $cmd 2>/dev/null"
       sed -i '/^options nf_conntrack hashsize=/d' "$MODPROBE_FILE" 2>/dev/null
       line_add "$MODPROBE_FILE" "options nf_conntrack hashsize=$v" ;;
     ports)
-      local lo=${v%% *} res old_res listen
+      local lo=${v%% *} hi=${v##* } olo ohi res old_res listen cnt
+      olo=$(echo "${C_CUR[i]}" | awk '{print $1}'); ohi=$(echo "${C_CUR[i]}" | awk '{print $2}')
       old_res=$(sc net.ipv4.ip_local_reserved_ports)
-      listen=$(ss -Hltun 2>/dev/null | awk '{n=split($5,a,":"); p=a[n]; if(p ~ /^[0-9]+$/ && p>='"$lo"') print p}' | sort -un | paste -sd, -)
-      res=$(printf '%s,%s' "$old_res" "$listen" | tr ',' '\n' | grep -v '^$' | sort -un | paste -sd, -)
-      if [ -n "$res" ]; then
+      # Резервируем только порты сервисов, попавшие в НОВЫЕ куски диапазона ([lo, olo) и (ohi, hi]).
+      # Внутри старого диапазона сейчас сидят исходящие UDP-сокеты Xray (ss -l их тоже показывает) —
+      # это не сервисы, их не трогаем.
+      listen=$(ss -Hltun 2>/dev/null | awk -v lo="$lo" -v olo="$olo" -v ohi="$ohi" -v hi="$hi" \
+        '{n=split($5,a,":"); p=a[n]; if(p ~ /^[0-9]+$/ && ((p>=lo && p<olo) || (p>ohi && p<=hi))) print p}' | sort -un | paste -sd, -)
+      if [ -n "$listen" ]; then
+        res=$(printf '%s,%s' "$old_res" "$listen" | tr ',' '\n' | grep -v '^$' | sort -un | paste -sd, -)
         sysctl -w "net.ipv4.ip_local_reserved_ports=$res" >/dev/null 2>&1 || return 1
         undo "sysctl -w 'net.ipv4.ip_local_reserved_ports=$old_res' >/dev/null"
         conf_set "$SYSCTL_FILE" net.ipv4.ip_local_reserved_ports "$res"
-        note "   зарезервированы порты: $res"
+        cnt=$(echo "$listen" | tr ',' '\n' | wc -l)
+        note "   зарезервированы порты сервисов ($cnt): $(echo "$listen" | cut -c1-120)"
       fi
       set_sysctl "$k" "$v" ;;
     nicq)
@@ -665,6 +693,12 @@ tc qdisc show dev $x | grep -q '^qdisc fq ' || $cmd 2>/dev/null"
       ethtool -L "$k" "$kind" "$v" 2>/dev/null || return 1
       undo "ethtool -L $k $kind ${C_CUR[i]} 2>/dev/null"
       boot_frag "10-queues-$k" "ethtool -L $k $kind $v 2>/dev/null" ;;
+    fixres)
+      local old_r; old_r=$(sc "$k")
+      sysctl -w "$k=${C_ARG[i]}" >/dev/null 2>&1 || return 1
+      undo "sysctl -w '$k=$old_r' >/dev/null"
+      if [ -n "${C_ARG[i]}" ]; then conf_set "$SYSCTL_FILE" "$k" "${C_ARG[i]}"
+      else sed -i '/^net\.ipv4\.ip_local_reserved_ports/d' "$SYSCTL_FILE"; fi ;;
     ringkeep)
       boot_frag "15-ring-$k" "ethtool -G $k rx ${v%% *} 2>/dev/null" ;;
     ring)
@@ -709,7 +743,7 @@ conflicts() { # наши ключи, заданные иначе в других
       line=$(grep -E "^[[:space:]]*${k//./[./]}[[:space:]]*=" "$f" 2>/dev/null | tail -1) || continue
       [ -z "$line" ] && continue
       [ "$(echo "${line#*=}" | sed 's/^ *//;s/ *$//' | tr -s ' \t' ' ')" = "$v" ] && continue
-      warn "$f тоже задаёт $k (${line#*=}) — при «sysctl --system» может перебить наше значение"
+      warn "$f тоже задаёт $k = $(echo "${line#*=}" | sed 's/^ *//') — при «sysctl --system» может перебить наше значение"
     done
   done < "$SYSCTL_FILE"
 }
