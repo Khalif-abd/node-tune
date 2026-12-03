@@ -12,7 +12,7 @@
 # Правила: ничего не меняет без подтверждения, никогда не понижает то, что уже поднято,
 # не трогает iptables/nftables и конфиги Docker, пишет только в свои файлы.
 
-VERSION=0.1.1
+VERSION=0.1.2
 set -u
 export LC_ALL=C
 
@@ -74,8 +74,8 @@ wrap() { # wrap ширина отступ текст — перенос по с�
 pow2down(){ local n=$1 p=1; while [ $((p*2)) -le "$n" ]; do p=$((p*2)); done; echo "$p"; }
 ask()    { # ask "вопрос" → 0 = да
   [ "${ASSUME_YES:-0}" = 1 ] && return 0
-  local a; printf '%s [д/н]: ' "$1"; read -r a </dev/tty || return 1
-  [[ "$a" =~ ^[дДyY] ]]
+  local a; printf '%s [y/N]: ' "$1"; read -r a </dev/tty || return 1
+  [[ "$a" =~ ^[yYдД] ]]
 }
 
 # --- план изменений ----------------------------------------------------------
@@ -713,11 +713,11 @@ cmd_apply() {
   echo
   if [ "${ASSUME_YES:-0}" = 1 ]; then for ((i = 0; i < n; i++)); do sel+=("$i"); done
   else
-    printf '%sПрименить:%s [в]сё · номера через пробел · [н]ичего: ' "$BO" "$N"
+    printf '%sПрименить всё?%s [Y/n] или номера через пробел (например: 1 3 5): ' "$BO" "$N"
     read -r pick </dev/tty || pick=н
     case "$pick" in
-      ''|в|В|all|a) for ((i = 0; i < n; i++)); do sel+=("$i"); done ;;
-      н|Н|n|N) echo "Ничего не меняю."; return 0 ;;
+      ''|y|Y|yes|д|Д) for ((i = 0; i < n; i++)); do sel+=("$i"); done ;;
+      n|N|no|н|Н) echo "Ничего не меняю."; return 0 ;;
       *) for x in $pick; do isnum "$x" && [ "$x" -ge 1 ] && [ "$x" -le "$n" ] && sel+=($((x - 1))); done ;;
     esac
   fi
