@@ -12,7 +12,7 @@
 # Правила: ничего не меняет без подтверждения, никогда не понижает то, что уже поднято,
 # не трогает iptables/nftables и конфиги Docker, пишет только в свои файлы.
 
-VERSION=0.1.2
+VERSION=0.1.3
 set -u
 export LC_ALL=C
 
@@ -75,7 +75,9 @@ pow2down(){ local n=$1 p=1; while [ $((p*2)) -le "$n" ]; do p=$((p*2)); done; ec
 ask()    { # ask "вопрос" → 0 = да
   [ "${ASSUME_YES:-0}" = 1 ] && return 0
   local a; printf '%s [y/N]: ' "$1"; read -r a </dev/tty || return 1
-  [[ "$a" =~ ^[yYдД] ]]
+  a=$(printf '%s' "$a" | tr -d '\r' | sed 's/^[[:space:]]*//')
+  a=$(printf '%s' "$a" | tr 'A-Z' 'a-z' | sed 's/[[:space:]]*$//')
+  [ "$a" = y ] || [ "$a" = yes ]
 }
 
 # --- план изменений ----------------------------------------------------------
@@ -443,7 +445,12 @@ analyze() {
     else ok "RPS уже включён"; fi
   fi
   if awk -v s="$SOFT_MAX" 'BEGIN{exit !(s>=20)}'; then
-    bad "$SOFT_CPU занят прерываниями сети на $SOFT_MAX% — при росте трафика оно упрётся первым"
+    local hmsg="$SOFT_CPU занят прерываниями сети на $SOFT_MAX% — при росте трафика оно упрётся первым"
+    if awk -v s="$SOFT_MAX" 'BEGIN{exit !(s>=40)}'; then bad "$hmsg"; else warn "$hmsg"; fi
+    # одна очередь и RPS уже включён: прерывание карты всё равно приходит на одно ядро
+    if [ "$min_rxq" = 1 ] && [ "$CPUS" -gt 1 ] && [ -n "$(cat "/sys/class/net/${PHYS[0]}/queues/rx-0/rps_cpus" 2>/dev/null | tr -d ',0')" ]; then
+      tip "У карты одна очередь: RPS раздаёт пакеты по ядрам, но само прерывание карты всё равно приходит на одно ядро. Дальше поможет только многоочередная карта — попросить хостинг включить multiqueue virtio (очередей = числу vCPU). Тогда node-tune предложит их включить."
+    fi
   fi
   if [ "$min_rxq" -gt 1 ] && ! pgrep -x irqbalance >/dev/null 2>&1 && [ "${NETRX_ACTIVE:-0}" -le 1 ] && [ "${NETRX_SUM:-0}" -gt 1000 ]; then
     tip "Прерывания карты идут на одно ядро, irqbalance не запущен. Поставить: apt install irqbalance  (раздаёт прерывания очередей по ядрам)."
@@ -477,7 +484,7 @@ analyze() {
       local big; big=$(find /var/lib/docker/containers -name '*-json.log' -size +100M -printf '%s\n' 2>/dev/null | sort -n | tail -1)
       local w="Логи Docker без ограничения размера"; [ -n "$big" ] && w="$w (самый большой уже $(human "$big"))"
       warn "$w"
-      tip "Логи Docker: в /etc/docker/daemon.json добавить  \"log-driver\": \"json-file\", \"log-opts\": {\"max-size\": \"50m\", \"max-file\": \"3\"}  — действует на пересозданные контейнеры. ($S_DOCKER_LOG)"
+      tip "Логи Docker лежат на сервере: /var/lib/docker/containers/<id>/<id>-json.log. Размер по контейнерам: for c in \$(docker ps -q); do docker inspect -f '{{.Name}} {{.LogPath}}' \$c; done | while read n p; do echo \"\$(du -h \$p | cut -f1) \$n\"; done. Ограничить: в /etc/docker/daemon.json (по умолчанию его нет — создать) {\"log-driver\": \"json-file\", \"log-opts\": {\"max-size\": \"50m\", \"max-file\": \"3\"}}, затем systemctl restart docker и пересоздать контейнеры (docker compose up -d --force-recreate). Ошибка в JSON не даст Docker запуститься — проверить до рестарта: dockerd --validate. ($S_DOCKER_LOG)"
     else ok "Логи Docker ограничены по размеру"; fi
   fi
   tip "Мёртвые мобильные клиенты: на входящих соединениях Xray keepalive по умолчанию выключен, системные tcp_keepalive_* на них не действуют. В профиле Xray у inbound: \"sockopt\": {\"tcpKeepAliveIdle\": 120, \"tcpKeepAliveInterval\": 30}. ($S_XRAY_SOCK , $S_CF_DIE)"
@@ -713,13 +720,20 @@ cmd_apply() {
   echo
   if [ "${ASSUME_YES:-0}" = 1 ]; then for ((i = 0; i < n; i++)); do sel+=("$i"); done
   else
-    printf '%sПрименить всё?%s [Y/n] или номера через пробел (например: 1 3 5): ' "$BO" "$N"
-    read -r pick </dev/tty || pick=н
-    case "$pick" in
-      ''|y|Y|yes|д|Д) for ((i = 0; i < n; i++)); do sel+=("$i"); done ;;
-      n|N|no|н|Н) echo "Ничего не меняю."; return 0 ;;
-      *) for x in $pick; do isnum "$x" && [ "$x" -ge 1 ] && [ "$x" -le "$n" ] && sel+=($((x - 1))); done ;;
-    esac
+    while :; do
+      printf '%sПрименить всё?%s [Y/n] или номера через пробел (например: 1 3 5): ' "$BO" "$N"
+      read -r pick </dev/tty || pick=n
+      # без пробелов и \r по краям, латиница в нижний регистр
+      pick=$(printf '%s' "$pick" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr 'A-Z' 'a-z')
+      case "$pick" in
+        ''|y|yes) for ((i = 0; i < n; i++)); do sel+=("$i"); done; break ;;
+        n|no) echo "Ничего не меняю."; return 0 ;;
+      esac
+      sel=()
+      for x in $pick; do isnum "$x" && [ "$x" -ge 1 ] && [ "$x" -le "$n" ] && sel+=($((x - 1))); done
+      [ "${#sel[@]}" -gt 0 ] && break
+      echo "   Не понял «$pick». Ответь y, n или номера пунктов от 1 до $n."
+    done
   fi
   [ "${#sel[@]}" -eq 0 ] && { echo "Ничего не выбрано."; return 0; }
 
