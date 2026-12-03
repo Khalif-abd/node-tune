@@ -12,7 +12,7 @@
 # Правила: ничего не меняет без подтверждения, никогда не понижает то, что уже поднято,
 # не трогает iptables/nftables и конфиги Docker, пишет только в свои файлы.
 
-VERSION=0.1.0
+VERSION=0.1.1
 set -u
 export LC_ALL=C
 
@@ -79,10 +79,25 @@ ask()    { # ask "вопрос" → 0 = да
 }
 
 # --- план изменений ----------------------------------------------------------
-C_KIND=() C_KEY=() C_CUR=() C_NEW=() C_TITLE=() C_WHY=() C_SRC=() C_RISK=() C_ARG=()
-add() { # kind key cur new title why src [risk] [arg]
+C_KIND=() C_KEY=() C_CUR=() C_NEW=() C_TITLE=() C_WHY=() C_SRC=() C_RISK=() C_ARG=() C_PRIO=()
+PRIO=2
+add() { # kind key cur new title why src [risk] [arg]; перед вызовом PRIO=1 — «важно»
   C_KIND+=("$1"); C_KEY+=("$2"); C_CUR+=("$3"); C_NEW+=("$4"); C_TITLE+=("$5")
-  C_WHY+=("$6"); C_SRC+=("$7"); C_RISK+=("${8:-}"); C_ARG+=("${9:-}")
+  C_WHY+=("$6"); C_SRC+=("$7"); C_RISK+=("${8:-}"); C_ARG+=("${9:-}"); C_PRIO+=("$PRIO"); PRIO=2
+}
+sort_plan() { # важное — первым, порядок внутри группы сохраняем
+  local order=() i p a
+  for p in 1 2; do for ((i = 0; i < ${#C_KIND[@]}; i++)); do [ "${C_PRIO[i]}" = "$p" ] && order+=("$i"); done; done
+  for a in C_KIND C_KEY C_CUR C_NEW C_TITLE C_WHY C_SRC C_RISK C_ARG C_PRIO; do
+    local -n arr=$a; local tmp=()
+    for i in "${order[@]}"; do tmp+=("${arr[i]}"); done
+    arr=("${tmp[@]}"); unset -n arr
+  done
+}
+plural() { # plural N "ядро" "ядра" "ядер"
+  local n=$(( $1 % 100 )) m=$(( $1 % 10 ))
+  if [ "$n" -ge 11 ] && [ "$n" -le 14 ]; then echo "$4"
+  elif [ "$m" = 1 ]; then echo "$2"; elif [ "$m" -ge 2 ] && [ "$m" -le 4 ]; then echo "$3"; else echo "$4"; fi
 }
 TIPS=()
 tip() { TIPS+=("$1"); }
@@ -219,7 +234,7 @@ analyze() {
   else
     warn "Алгоритм TCP: $cc"
     if echo "$avail" | grep -qw bbr || modinfo tcp_bbr >/dev/null 2>&1; then
-      add bbr net.ipv4.tcp_congestion_control "$cc" bbr "Алгоритм TCP: BBR" \
+      PRIO=1; add bbr net.ipv4.tcp_congestion_control "$cc" bbr "Алгоритм TCP: BBR" \
         "Скорость считает по задержке, а не по потерям — на мобильных и дальних каналах клиентов держит скорость выше. Действует на новые соединения." \
         "$S_CF_TCP"
     else
@@ -237,7 +252,7 @@ analyze() {
   else
     local now="$qd"; [ "$qd" = fq ] && now="fq в настройке, но на ${live_bad[*]} другая"
     warn "Очередь пакетов: $now"
-    add qdisc net.core.default_qdisc "$now" fq "Очередь пакетов fq" \
+    PRIO=1; add qdisc net.core.default_qdisc "$now" fq "Очередь пакетов fq" \
       "fq — штатная пара к BBR для трафика, который создаёт сам сервер (Xray как раз такой): ровно раздаёт скорость (pacing). Без fq BBR делает это сам, таймером на каждый сокет — дороже по CPU. cake без заданной скорости канала ничего не ограничивает." \
       "$S_FQ  $S_BBR" "" "${live_bad[*]:-}"
   fi
@@ -246,7 +261,7 @@ analyze() {
   local buf=$((32 * 1024 * 1024)); [ "$RAM_GB" -lt 4 ] && buf=$((16 * 1024 * 1024))
   for k in tcp_rmem tcp_wmem; do
     cur=$(sc net.ipv4.$k); isnum "$(f3 "$cur")" || continue
-    if [ "$(f3 "$cur")" -ge "$buf" ]; then
+    if [ "$(f3 "$cur")" -ge $((buf * 3 / 4)) ]; then
       ok "$k: до $(human "$(f3 "$cur")") на соединение"
       if [ "$RAM_GB" -lt 8 ] && [ "$(f3 "$cur")" -gt $((buf * 2)) ]; then
         note "   для ${RAM_GB} ГБ RAM это много: при пике память ядра под TCP кончится раньше — см. tcp_mem"
@@ -357,6 +372,7 @@ analyze() {
     if [ "$pct" -ge 90 ]; then bad "$line — близко к пределу, новые соединения начнут теряться"
     elif [ "$pct" -ge 70 ]; then warn "$line"; else ok "$line"; fi
     if [ "$ctm" -lt "$t" ]; then
+      [ "$pct" -ge 70 ] && PRIO=1
       add conntrack net.netfilter.nf_conntrack_max "$ctm" "$t" "Таблица conntrack: $(num "$t") записей (~$(human $((t * obj))))" \
         "Таблица отслеживания соединений файрвола. Когда заполнена — новые соединения молча отбрасываются. Размер — до $budget% RAM; хэш-таблица ставится такого же размера, иначе поиск в ней замедляется. Загружаем модуль при старте, чтобы настройка не терялась после перезагрузки." \
         "$S_CT" "" "$ctb"
@@ -396,7 +412,7 @@ analyze() {
       bad "$i: карта теряет на приёме $(num $((md / SAMPLE_SEC))) пакетов/с ($(awk -v a="$md" -v b="$pd" 'BEGIN{printf "%.3f", (b>0?a*100/b:0)}')%)"
       t=4096; isnum "$N_RING_MAX" && [ "$N_RING_MAX" -lt "$t" ] && t=$N_RING_MAX
       if isnum "$N_RING" && [ "$N_RING" -lt "$t" ]; then
-        add ring "$i" "$N_RING" "$t" "$i: буфер приёма $t (сейчас $N_RING из $N_RING_MAX)" \
+        PRIO=1; add ring "$i" "$N_RING" "$t" "$i: буфер приёма $t (сейчас $N_RING из $N_RING_MAX)" \
           "Карта выбрасывает пакеты, когда при всплеске трафика её кольцевой буфер заполнен, а ядро ещё не забрало предыдущие. $N_RING мест на очередь для такой скорости мало. Максимум $N_RING_MAX не ставим: больше памяти и задержки, 4096 — пример из руководства Intel." \
           "$S_INTEL700" "порт на 1–2 с теряет связь. В bond порты меняются по одному с ожиданием подъёма — трафик держит второй; на одиночной карте клиенты переподключатся"
       else
@@ -419,10 +435,15 @@ analyze() {
   if [ "$CPUS" -gt 1 ] && [ "$min_rxq" -gt 0 ] && [ $((eff * 2)) -le "$CPUS" ]; then
     local rps_now; rps_now=$(cat "/sys/class/net/${PHYS[0]}/queues/rx-0/rps_cpus" 2>/dev/null | tr -d ',0')
     if [ -z "$rps_now" ]; then
-      add rps "${PHYS[*]}" "выкл" "все $CPUS ядер" "Раздать обработку входящих пакетов на все ядра (RPS/RFS)" \
-        "У карты $min_rxq очеред(и) на $CPUS ядер — весь входящий трафик разбирают $min_rxq ядр(а), остальные ждут. RPS передаёт пакеты другим ядрам, RFS — тому ядру, где работает поток Xray этого соединения." \
+      local hot; hot=$(awk -v s="$SOFT_MAX" 'BEGIN{print (s>=20)?1:0}')
+      [ "$hot" = 1 ] && PRIO=1
+      add rps "${PHYS[*]}" "выкл" "все $CPUS $(plural "$CPUS" ядро ядра ядер)" "Раздать обработку входящих пакетов на все ядра (RPS/RFS)" \
+        "У карты $min_rxq $(plural "$min_rxq" очередь очереди очередей) на $CPUS $(plural "$CPUS" ядро ядра ядер) — весь входящий трафик разбирает $min_rxq $(plural "$min_rxq" ядро ядра ядер), остальные ждут.$([ "$hot" = 1 ] && echo " Сейчас $SOFT_CPU занят прерываниями на $SOFT_MAX% — оно упрётся первым.") RPS передаёт пакеты другим ядрам, RFS — тому ядру, где работает поток Xray этого соединения." \
         "$S_SCALE" "немного больше нагрузки на CPU; сравни загрузку ядер до и после"
     else ok "RPS уже включён"; fi
+  fi
+  if awk -v s="$SOFT_MAX" 'BEGIN{exit !(s>=20)}'; then
+    bad "$SOFT_CPU занят прерываниями сети на $SOFT_MAX% — при росте трафика оно упрётся первым"
   fi
   if [ "$min_rxq" -gt 1 ] && ! pgrep -x irqbalance >/dev/null 2>&1 && [ "${NETRX_ACTIVE:-0}" -le 1 ] && [ "${NETRX_SUM:-0}" -gt 1000 ]; then
     tip "Прерывания карты идут на одно ядро, irqbalance не запущен. Поставить: apt install irqbalance  (раздаёт прерывания очередей по ядрам)."
@@ -468,7 +489,7 @@ analyze() {
 show_server() {
   hdr "🖥  Сервер"
   local kind="виртуалка ($VIRT)"; [ "$VIRT" = none ] && kind="выделенный"
-  kv "CPU" "$CPUS потоков · ${CPU_MODEL:-?} · $kind"
+  kv "CPU" "$CPUS $(plural "$CPUS" поток потока потоков) · ${CPU_MODEL:-?} · $kind"
   kv "Память" "${RAM_GB} ГБ"
   kv "Ядро" "$KERNEL"
 
@@ -478,7 +499,7 @@ show_server() {
   for i in "${PHYS[@]}"; do
     [ -e "/sys/class/net/$i/device" ] || { kv "$i" "виртуальный, без карты"; continue; }
     nic_info "$i"
-    local sp="скорость ?"; [ -n "$N_SPEED" ] && sp="$((N_SPEED / 1000)) Гбит/с"; [ -n "$N_SPEED" ] && [ "$N_SPEED" -lt 1000 ] && sp="$N_SPEED Мбит/с"
+    local sp="скорость не сообщает"; [ -n "$N_SPEED" ] && sp="$((N_SPEED / 1000)) Гбит/с"; [ -n "$N_SPEED" ] && [ "$N_SPEED" -lt 1000 ] && sp="$N_SPEED Мбит/с"
     local q="очередей $N_RXQ"; isnum "$N_QMAX" && q="очередей ${N_QCUR:-$N_RXQ} из $N_QMAX"
     local rg=""; [ -n "$N_RING" ] && rg=" · буфер приёма $N_RING из $N_RING_MAX"
     kv "$i" "${N_DRV:-?} · $sp · $q$rg"
@@ -495,7 +516,7 @@ show_server() {
   fi
   kv "Трафик" "$tr"
   [ -n "$port" ] && note "              скорость порта — по карте; хостинг может резать канал ниже"
-  if [ "${NETRX_SUM:-0}" -gt 1000 ]; then kv "Приём" "сеть разбирают $NETRX_ACTIVE ядер из $CPUS"
+  if [ "${NETRX_SUM:-0}" -gt 1000 ]; then kv "Приём" "сеть разбирают $NETRX_ACTIVE $(plural "$NETRX_ACTIVE" ядро ядра ядер) из $CPUS"
   else kv "Приём" "трафика мало — распределение по ядрам не видно"; fi
   kv "Прерывания" "самое загруженное ядро: $SOFT_CPU — ${SOFT_MAX}%"
   if [ "$VIRT" != none ]; then
@@ -509,7 +530,8 @@ show_plan() {
   else
     hdr "🛠  Что предлагаю ($n)"
     for ((i = 0; i < n; i++)); do
-      printf '\n   %s%d. %s%s\n' "$BO" $((i + 1)) "${C_TITLE[i]}" "$N"
+      local tag=""; [ "${C_PRIO[i]}" = 1 ] && tag="🔥 "
+      printf '\n   %s%d. %s%s%s\n' "$BO" $((i + 1)) "$tag" "${C_TITLE[i]}" "$N"
       printf '      %sсейчас:%s %s  →  %s%s%s\n' "$D" "$N" "${C_CUR[i]:-—}" "$G" "${C_NEW[i]}" "$N"
       wrap 90 '      ' "${C_WHY[i]}"
       [ -n "${C_RISK[i]}" ] && printf '      %s⚠️  %s%s\n' "$Y" "${C_RISK[i]}" "$N"
@@ -814,6 +836,7 @@ main() {
   show_server
   hdr "🔍 Проверка"
   analyze
+  sort_plan
   show_plan
   if [ "$cmd" = apply ]; then cmd_apply
   elif [ "${#C_KIND[@]}" -gt 0 ]; then printf '\n   Применить: %ssudo node-tune apply%s\n' "$BO" "$N"; fi
