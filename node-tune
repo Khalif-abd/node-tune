@@ -13,7 +13,7 @@
 # Правила: ничего не меняет без подтверждения, никогда не понижает то, что уже поднято,
 # не трогает iptables/nftables и конфиги Docker, пишет только в свои файлы.
 
-VERSION=0.1.6
+VERSION=0.1.7
 set -u
 export LC_ALL=C
 
@@ -198,10 +198,12 @@ sample() {
   declare -A m1 p1
   for i in "${PHYS[@]}"; do m1[$i]=$(nic_missed "$i"); p1[$i]=$(ifstat "$i" rx_packets); done
   rb1=$(ifstat "$DEF_IF" rx_bytes); tb1=$(ifstat "$DEF_IF" tx_bytes)
+  AOM1=$(tcpext TCPAbortOnMemory); MP1=$(tcpext TCPMemoryPressures)
   s1=$(grep '^cpu' /proc/stat); n1=$(grep 'NET_RX' /proc/softirqs 2>/dev/null)
   sleep "$SAMPLE_SEC"
   s2=$(grep '^cpu' /proc/stat); n2=$(grep 'NET_RX' /proc/softirqs 2>/dev/null)
   rb2=$(ifstat "$DEF_IF" rx_bytes); tb2=$(ifstat "$DEF_IF" tx_bytes)
+  AOM_D=$(( $(tcpext TCPAbortOnMemory || echo 0) - ${AOM1:-0} )); MP_D=$(( $(tcpext TCPMemoryPressures || echo 0) - ${MP1:-0} ))
   RX_MBPS=$(( (rb2 - rb1) * 8 / SAMPLE_SEC / 1000000 )); TX_MBPS=$(( (tb2 - tb1) * 8 / SAMPLE_SEC / 1000000 ))
   for i in "${PHYS[@]}"; do
     MISS_ALL[$i]=$(nic_missed "$i"); RXP_ALL[$i]=$(ifstat "$i" rx_packets)
@@ -219,6 +221,12 @@ sample() {
       {mx=0; s=0; for(i=2;i<=NF;i++){d[i]=$i-a[i]; s+=d[i]; if(d[i]>mx) mx=d[i]}
        c=0; for(i=2;i<=NF;i++) if(mx>0 && d[i]>=mx*0.1) c++; print c, s}' <(echo "$n1") <(echo "$n2"))
   fi
+}
+
+svc_ports() {
+  { ss -Hltn 2>/dev/null | awk '{print $4}'
+    ss -Hlunp 2>/dev/null | grep -vE '"(rw-core|xray)"' | awk '{print $4}'
+  } | awk '{n=split($1,a,":"); p=a[n]; if(p ~ /^[0-9]+$/) print p}' | sort -un
 }
 
 tcpext() { awk -v k="$1" '$1=="TcpExt:"{ if(!h){for(i=2;i<=NF;i++) n[i]=$i; h=1} else {for(i=2;i<=NF;i++) if(n[i]==k) print $i}}' /proc/net/netstat 2>/dev/null; }
@@ -300,8 +308,11 @@ analyze() {
     fi
   fi
   local mp ma; mp=$(tcpext TCPMemoryPressures); ma=$(tcpext TCPAbortOnMemory)
-  isnum "$mp" && [ "$mp" -gt 0 ] && bad "С загрузки ядро $(num "$mp") раз урезало TCP-память (TCPMemoryPressures)"
-  isnum "$ma" && [ "$ma" -gt 0 ] && bad "С загрузки $(num "$ma") соединений оборвано из-за нехватки TCP-памяти"
+  if [ "${AOM_D:-0}" -gt 0 ]; then bad "Прямо сейчас ядро рвёт соединения из-за нехватки TCP-памяти: $(num "$AOM_D") за $SAMPLE_SEC с"
+  elif [ "${MP_D:-0}" -gt 0 ]; then warn "Прямо сейчас ядро урезает TCP-память (TCPMemoryPressures)"
+  elif isnum "$ma" && [ "$ma" -gt 0 ]; then
+    note "   с загрузки $(num "$ma") соединений оборвано из-за нехватки TCP-памяти — сейчас не растёт"
+  fi
 
   # ---------- Мелкие TCP-настройки ----------
   v=$(sc net.ipv4.tcp_mtu_probing)
@@ -348,17 +359,17 @@ analyze() {
       "$S_CF_PORTS  $S_IPS" "сервис, который сейчас выключен и потом начнёт слушать порт в 10000–$plo, может не запуститься — добавь его порт в net.ipv4.ip_local_reserved_ports"
   else ok "Портов для исходящих: $(num $((phi - plo + 1)))"; fi
 
-  # ---------- Зарезервированные порты (ремонт за node-tune ≤ 0.1.5) ----------
+  # ---------- Зарезервированные порты (ремонт за node-tune ≤ 0.1.6) ----------
   local rsv rsvn keep
   rsv=$(sc net.ipv4.ip_local_reserved_ports)
   # ядро отдаёт список диапазонами: 33000-33100,40000 — считаем порты, а не элементы
   rsvn=$(echo "$rsv" | tr ',' '\n' | awk -F- 'NF==2{n+=$2-$1+1; next} /[0-9]/{n++} END{print n+0}')
   if [ "$rsvn" -gt 50 ] && grep -qs '^net.ipv4.ip_local_reserved_ports' "$SYSCTL_FILE"; then
     # порты сервисов вне стандартного диапазона 32768–60999
-    keep=$(ss -Hltun 2>/dev/null | awk '{n=split($5,a,":"); p=a[n]; if(p ~ /^[0-9]+$/ && p>=10000 && (p<32768 || p>60999)) print p}' | sort -un | paste -sd, -)
+    keep=$(svc_ports | awk '$1>=10000 && ($1<32768 || $1>60999)' | paste -sd, -)
     bad "Зарезервировано $(num "$rsvn") $(plural "$rsvn" порт порта портов) — это ошибка старой версии node-tune"
     PRIO=1; add fixres net.ipv4.ip_local_reserved_ports "$(num "$rsvn") $(plural "$rsvn" порт порта портов)" "${keep:-пусто}" "Убрать лишние зарезервированные порты" \
-      "node-tune 0.1.2–0.1.5 по ошибке резервировал порты, которые в момент применения занимали исходящие UDP-сессии пользователей. Оставляем только порты сервисов, которые сейчас слушают вне стандартного диапазона." \
+      "node-tune 0.1.2–0.1.6 по ошибке резервировал порты, которые в момент применения занимали исходящие UDP-сессии пользователей. Оставляем только порты сервисов, которые сейчас слушают вне стандартного диапазона." \
       "$S_IPS" "" "$keep"
   fi
 
@@ -675,10 +686,9 @@ tc qdisc show dev $x | grep -q '^qdisc fq ' || $cmd 2>/dev/null"
       olo=$(echo "${C_CUR[i]}" | awk '{print $1}'); ohi=$(echo "${C_CUR[i]}" | awk '{print $2}')
       old_res=$(sc net.ipv4.ip_local_reserved_ports)
       # Резервируем только порты сервисов, попавшие в НОВЫЕ куски диапазона ([lo, olo) и (ohi, hi]).
-      # Внутри старого диапазона сейчас сидят исходящие UDP-сокеты Xray (ss -l их тоже показывает) —
-      # это не сервисы, их не трогаем.
-      listen=$(ss -Hltun 2>/dev/null | awk -v lo="$lo" -v olo="$olo" -v ohi="$ohi" -v hi="$hi" \
-        '{n=split($5,a,":"); p=a[n]; if(p ~ /^[0-9]+$/ && ((p>=lo && p<olo) || (p>ohi && p<=hi))) print p}' | sort -un | paste -sd, -)
+      # Сокеты Xray (его исходящие UDP-сессии, ss -l их тоже показывает) — не сервисы: svc_ports их отбрасывает.
+      listen=$(svc_ports | awk -v lo="$lo" -v olo="$olo" -v ohi="$ohi" -v hi="$hi" \
+        '($1>=lo && $1<olo) || ($1>ohi && $1<=hi)' | paste -sd, -)
       if [ -n "$listen" ]; then
         res=$(printf '%s,%s' "$old_res" "$listen" | tr ',' '\n' | grep -v '^$' | sort -un | paste -sd, -)
         sysctl -w "net.ipv4.ip_local_reserved_ports=$res" >/dev/null 2>&1 || return 1
@@ -686,6 +696,7 @@ tc qdisc show dev $x | grep -q '^qdisc fq ' || $cmd 2>/dev/null"
         conf_set "$SYSCTL_FILE" net.ipv4.ip_local_reserved_ports "$res"
         cnt=$(echo "$listen" | tr ',' '\n' | wc -l)
         note "   зарезервированы порты сервисов ($cnt): $(echo "$listen" | cut -c1-120)"
+        [ "$cnt" -gt 30 ] && note "   много — проверь список: ss -Hlunp | grep -E ':(порт) '"
       fi
       set_sysctl "$k" "$v" ;;
     nicq)
