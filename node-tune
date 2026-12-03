@@ -13,7 +13,7 @@
 # Правила: ничего не меняет без подтверждения, никогда не понижает то, что уже поднято,
 # не трогает iptables/nftables и конфиги Docker, пишет только в свои файлы.
 
-VERSION=0.1.7
+VERSION=0.1.8
 set -u
 export LC_ALL=C
 
@@ -225,7 +225,9 @@ sample() {
 
 svc_ports() {
   { ss -Hltn 2>/dev/null | awk '{print $4}'
-    ss -Hlunp 2>/dev/null | grep -vE '"(rw-core|xray)"' | awk '{print $4}'
+    # UDP — только с известным владельцем: сокет, созданный во время обхода /proc, ss выводит без users:(()),
+    # а у Xray их постоянно сотни (исходящие UDP-сессии)
+    ss -Hlunp 2>/dev/null | grep 'users:((' | grep -vE '"(rw-core|xray)"' | awk '{print $4}'
   } | awk '{n=split($1,a,":"); p=a[n]; if(p ~ /^[0-9]+$/) print p}' | sort -un
 }
 
