@@ -7,7 +7,8 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/Khalif-abd/node-tune/ma
 ```
 
 ```bash
-node-tune                 # посмотреть сервер, ничего не меняет
+sudo node-tune            # меню
+node-tune check           # посмотреть сервер, ничего не меняет
 sudo node-tune apply      # применить — спросит, что именно
 sudo node-tune rollback   # вернуть как было до последнего apply
 sudo node-tune update     # обновить сам скрипт

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # node-tune — подбор сетевых настроек Linux под VPN-ноду (Xray / Remnawave).
 #
-#   node-tune            посмотреть сервер и что можно улучшить (ничего не меняет)
+#   node-tune            меню
+#   node-tune check      посмотреть сервер и что можно улучшить (ничего не меняет)
 #   node-tune apply      применить (спросит перед каждым шагом, сохранит старые значения)
 #   node-tune rollback   вернуть как было до последнего apply
 #   node-tune update     обновить сам скрипт
@@ -12,7 +13,7 @@
 # Правила: ничего не меняет без подтверждения, никогда не понижает то, что уже поднято,
 # не трогает iptables/nftables и конфиги Docker, пишет только в свои файлы.
 
-VERSION=0.1.3
+VERSION=0.1.4
 set -u
 export LC_ALL=C
 
@@ -721,12 +722,18 @@ cmd_apply() {
   if [ "${ASSUME_YES:-0}" = 1 ]; then for ((i = 0; i < n; i++)); do sel+=("$i"); done
   else
     while :; do
-      printf '%sПрименить всё?%s [Y/n] или номера через пробел (например: 1 3 5): ' "$BO" "$N"
+      if [ "${OFFER:-0}" = 1 ]; then
+        printf '%sПрименить?%s [y/N] или номера через пробел (например: 1 3 5): ' "$BO" "$N"
+      else
+        printf '%sПрименить всё?%s [Y/n] или номера через пробел (например: 1 3 5): ' "$BO" "$N"
+      fi
       read -r pick </dev/tty || pick=n
       # без пробелов и \r по краям, латиница в нижний регистр
       pick=$(printf '%s' "$pick" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr 'A-Z' 'a-z')
       case "$pick" in
-        ''|y|yes) for ((i = 0; i < n; i++)); do sel+=("$i"); done; break ;;
+        y|yes) for ((i = 0; i < n; i++)); do sel+=("$i"); done; break ;;
+        '') if [ "${OFFER:-0}" = 1 ]; then echo "Ничего не меняю."; return 0; fi
+            for ((i = 0; i < n; i++)); do sel+=("$i"); done; break ;;
         n|no) echo "Ничего не меняю."; return 0 ;;
       esac
       sel=()
@@ -811,7 +818,8 @@ usage() {
   cat <<EOF
 node-tune $VERSION — сетевые настройки Linux под VPN-ноду
 
-  node-tune              посмотреть сервер и что можно улучшить (ничего не меняет)
+  node-tune              меню
+  node-tune check        посмотреть сервер и что можно улучшить (ничего не меняет)
   node-tune apply        применить (спросит, что именно; сохранит старые значения)
   node-tune apply -y     применить всё без вопросов
   node-tune rollback     вернуть как было до последнего apply
@@ -822,19 +830,56 @@ node-tune $VERSION — сетевые настройки Linux под VPN-нод
 EOF
 }
 
+menu() {
+  local self c last
+  self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+  while :; do
+    printf '\n%snode-tune %s%s · %s\n' "$BO" "$VERSION" "$N" "$(hostname)"
+    last=$(ls -d "$STATE_DIR"/backup-* 2>/dev/null | grep -v '\.done$' | sort | tail -1)
+    if [ -n "$last" ]; then
+      last=${last##*backup-}
+      note "настройки применены: ${last:0:4}-${last:4:2}-${last:6:2} ${last:9:2}:${last:11:2}"
+    elif [ -f "$SYSCTL_FILE" ]; then note "настройки применены"
+    else note "настройки ещё не применялись"; fi
+    printf '\n'
+    printf '   1) 🔍 Проверить сервер\n'
+    printf '   2) ⚙️  Настроить\n'
+    printf '   3) ↩️  Откатить последнее применение\n'
+    printf '   4) 🔄 Обновить node-tune\n'
+    printf '   5) 🗑  Удалить node-tune\n'
+    printf '   0) Выход\n\n'
+    printf '   Выбор: '; read -r c </dev/tty || exit 0
+    c=$(printf '%s' "$c" | tr -d ' \r')
+    case "$c" in
+      1) bash "$self" check --offer ;;
+      2) bash "$self" apply -y ;;
+      3) bash "$self" rollback ;;
+      4) bash "$self" update; exit ;;
+      5) bash "$self" uninstall; [ -e "$self" ] || exit 0 ;;
+      0|q|'') exit 0 ;;
+      *) echo "   Нет такого пункта: $c"; continue ;;
+    esac
+    printf '\n   %sEnter — в меню%s ' "$D" "$N"; read -r _ </dev/tty || exit 0
+  done
+}
+
 main() {
   local cmd=check
+  # без аргументов в терминале — меню; без терминала (скрипты, cron) — проверка, как раньше
+  if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then cmd=menu; fi
   for a in "$@"; do
     case "$a" in
       apply|rollback|check|update|uninstall) cmd=$a ;;
       remove|delete) cmd=uninstall ;;
       -y|--yes) ASSUME_YES=1 ;;
+      --offer) OFFER=1 ;;
       -h|--help|help) usage; exit 0 ;;
       -v|--version|version) echo "node-tune $VERSION"; exit 0 ;;
       *) usage; exit 1 ;;
     esac
   done
   [ "$(uname -s)" = Linux ] || die "Только для Linux"
+  [ "$cmd" = menu ] && { menu; exit; }
   [ "$cmd" = rollback ] && { cmd_rollback; exit; }
   [ "$cmd" = uninstall ] && { cmd_uninstall; exit; }
   if [ "$cmd" = update ]; then
@@ -853,7 +898,8 @@ main() {
   sort_plan
   show_plan
   if [ "$cmd" = apply ]; then cmd_apply
-  elif [ "${#C_KIND[@]}" -gt 0 ]; then printf '\n   Применить: %ssudo node-tune apply%s\n' "$BO" "$N"; fi
+  elif [ "${OFFER:-0}" = 1 ] && [ "${#C_KIND[@]}" -gt 0 ] && [ "$(id -u)" = 0 ]; then cmd_apply
+  elif [ "${#C_KIND[@]}" -gt 0 ]; then printf '\n   Применить: %ssudo node-tune apply%s (или пункт 2 в меню)\n' "$BO" "$N"; fi
   echo
 }
 

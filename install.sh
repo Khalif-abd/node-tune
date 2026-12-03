@@ -31,4 +31,4 @@ bash -n "$tmp/node-tune" || die "Синтаксическая ошибка в no
 
 install -m 755 "$tmp/node-tune" "$BIN.new.$$" && mv -f "$BIN.new.$$" "$BIN"
 say "Установлено: $BIN ($("$BIN" --version))"
-say "Посмотреть сервер: node-tune   ·   применить: sudo node-tune apply"
+say "Меню: sudo node-tune   ·   проверка: node-tune check"
